@@ -224,10 +224,6 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (e) { return null; }
     };
 
-    // --- Password helpers (stored in sessionStorage, validated server-side) ---
-    const getStoredPassword = () => sessionStorage.getItem('uploadPassword');
-    const setStoredPassword = (pwd) => sessionStorage.setItem('uploadPassword', pwd);
-
     // Sent to the workers, which verify the signature before trusting the email.
     // A forged localStorage value gets a 401/403 rather than access.
     const getAuthHeaders = () => {
@@ -235,20 +231,22 @@ document.addEventListener('DOMContentLoaded', () => {
         return credential ? { Authorization: `Bearer ${credential}` } : {};
     };
 
-    // Authenticated fetch for admin endpoints (sends password + Google email)
+    // Admin access is the verified Google account alone: the worker checks the
+    // token's signed email against ADMIN_EMAILS.
+    const isAdminUser = () => !!currentUser && ADMIN_EMAILS.includes(currentUser.email);
+
+    // Authenticated fetch for admin endpoints (sends the Google ID token)
     const fetchAdmin = async (endpoint, options = {}) => {
-        const password = getStoredPassword();
-        if (!password) {
-            renderPasswordModal('admin');
-            return null;
-        }
-        const headers = { ...options.headers, ...getAuthHeaders(), 'X-Upload-Password': password };
+        const headers = { ...options.headers, ...getAuthHeaders() };
         if (currentUser) headers['X-User-Name'] = currentUser.name;
         try {
             const res = await fetch(`${MAIN_API_URL}${endpoint}`, { ...options, headers });
             if (res.status === 401) {
-                sessionStorage.removeItem('uploadPassword');
-                renderPasswordModal('admin');
+                renderGoogleSignInPrompt('admin');
+                return null;
+            }
+            if (res.status === 403) {
+                renderAdminDenied();
                 return null;
             }
             if (!res.ok) throw new Error('API Error');
@@ -799,7 +797,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const filtered = data.filter(s => s.rabbi && s.rabbi.toLowerCase() === 'time4mishna');
 
             // Check if user is authorized to upload
-            const canUpload = currentUser && ADMIN_EMAILS.includes(currentUser.email) && getStoredPassword();
+            const canUpload = isAdminUser();
 
             contentArea.innerHTML = `
                  <div class="flex-between" style="margin-bottom: 30px;">
@@ -1275,7 +1273,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         admin: async () => {
             if (!currentUser) return renderGoogleSignInPrompt('admin');
-            if (!getStoredPassword()) return renderPasswordModal('admin');
+            if (!isAdminUser()) return renderAdminDenied();
             const [data, logs] = await Promise.all([
                 fetchAdmin('/api/admin/shiurim'),
                 fetchAdmin('/api/admin/upload-logs?limit=200')
@@ -1343,21 +1341,18 @@ document.addEventListener('DOMContentLoaded', () => {
                         refreshStatus.textContent = `Refreshing thumbnail ${completed + failed + 1} of ${videos.length}...`;
                         try {
                             const frame = await captureFirstFrame(video.playbackUrl);
-                            const password = getStoredPassword();
                             const response = await fetch(`${MAIN_API_URL}/api/admin/refresh-thumbnails`, {
                                 method: 'POST',
                                 headers: {
                                     'Content-Type': 'application/json',
                                     ...getAuthHeaders(),
-                                    'X-Upload-Password': password,
                                     'X-User-Email': currentUser.email,
                                     'X-User-Name': currentUser.name
                                 },
                                 body: JSON.stringify({ key: video.id, thumbnail: frame })
                             });
                             if (response.status === 401) {
-                                sessionStorage.removeItem('uploadPassword');
-                                renderPasswordModal('admin');
+                                renderGoogleSignInPrompt('admin');
                                 return;
                             }
                             const result = await response.json();
@@ -1393,7 +1388,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         upload: async () => {
             if (!currentUser) return renderGoogleSignInPrompt('upload');
-            if (!getStoredPassword()) return renderPasswordModal('upload');
+            if (!isAdminUser()) return renderAdminDenied();
 
             // Get existing rabbis for the datalist
             const data = await getAllShiurim();
@@ -1450,10 +1445,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     const file = fInput.files[0];
                     if (!capturedThumbnailDataUrl) throw new Error('Capture thumbnail first');
 
-                    const password = getStoredPassword();
                     const authHeaders = {
                         ...getAuthHeaders(),
-                        'X-Upload-Password': password,
                         'X-User-Email': currentUser.email,
                         'X-User-Name': currentUser.name
                     };
@@ -1470,8 +1463,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         })
                     });
                     if (prep.status === 401) {
-                        sessionStorage.removeItem('uploadPassword');
-                        renderPasswordModal('upload');
+                        renderGoogleSignInPrompt('upload');
                         return;
                     }
                     const { r2Key, uploadId, thumbnailUrl } = await prep.json();
@@ -1528,7 +1520,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         upload_time4mishna: () => {
             if (!currentUser) return renderGoogleSignInPrompt('upload_time4mishna');
-            if (!getStoredPassword()) return renderPasswordModal('upload_time4mishna');
+            if (!isAdminUser()) return renderAdminDenied();
             contentArea.innerHTML = `
         <div style="max-width:600px; margin:0 auto; background:var(--bg-surface-solid); padding:32px; border-radius:var(--radius-lg); border:1px solid var(--border-light);">
             <div class="flex-between" style="margin-bottom:24px;">
@@ -1556,10 +1548,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     const file = fInput.files[0];
                     if (!file) throw new Error('No file selected');
 
-                    const password = getStoredPassword();
                     const authHeaders = {
                         ...getAuthHeaders(),
-                        'X-Upload-Password': password,
                         'X-User-Email': currentUser.email,
                         'X-User-Name': currentUser.name
                     };
@@ -1575,8 +1565,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         })
                     });
                     if (prep.status === 401) {
-                        sessionStorage.removeItem('uploadPassword');
-                        renderPasswordModal('upload_time4mishna');
+                        renderGoogleSignInPrompt('upload_time4mishna');
                         return;
                     }
                     const { r2Key, uploadId } = await prep.json();
@@ -1643,39 +1632,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function renderPasswordModal(target) {
-        if (!currentUser) return renderGoogleSignInPrompt(target);
-
+    function renderAdminDenied() {
         contentArea.innerHTML = `
-    <div style="max-width:400px; margin:60px auto; background:var(--bg-surface-solid); padding:30px; border-radius:var(--radius-md); border:1px solid var(--border-light); text-align:center;">
-        <h3>Admin Access</h3>
-        <p style="color:var(--text-muted); margin:12px 0;">Signed in as ${escapeHtml(currentUser.name)}</p>
-        <input type="password" id="pwd" placeholder="Admin Password" style="margin:16px 0;">
-        <button id="pwdBtn" class="btn btn-primary">Unlock</button>
+    <div style="max-width:420px; margin:60px auto; background:var(--bg-surface-solid); padding:30px; border-radius:var(--radius-md); border:1px solid var(--border-light); text-align:center;">
+        <h3>Admin Access Only</h3>
+        <p style="color:var(--text-muted); margin:12px 0 20px;">${currentUser ? `Signed in as ${escapeHtml(currentUser.email)}. ` : ''}Uploading and the admin dashboard require an admin Google account.</p>
+        <button class="btn btn-secondary" onclick="loadPage('home'); return false;">Back to Home</button>
     </div>
 `;
-        document.getElementById('pwdBtn').onclick = async () => {
-            const password = document.getElementById('pwd').value;
-            if (!password) return alert('Please enter a password');
-            try {
-                const res = await fetch(`${MAIN_API_URL}/api/admin/shiurim`, {
-                    headers: {
-                        ...getAuthHeaders(),
-                        'X-Upload-Password': password,
-                        'X-User-Email': currentUser.email,
-                        'X-User-Name': currentUser.name
-                    }
-                });
-                if (res.ok) {
-                    setStoredPassword(password);
-                    loadPage(target);
-                } else {
-                    alert('Incorrect password, or your Google sign-in has expired. Reload the page and sign in again.');
-                }
-            } catch (err) {
-                alert('Failed to verify password');
-            }
-        };
     }
 
     // --- Routing & Transitions ---

@@ -14,7 +14,7 @@ Library and media
 - `GET /api/shiurim/id/:id` — one shiur
 - `GET|HEAD /api/video-proxy?key=…` — serves videos/thumbnails from R2 (Range aware)
 
-Admin (require `X-Upload-Password` **and** a verified admin Google ID token)
+Admin (require a verified admin Google ID token)
 - `POST /api/admin/prepare-upload`, `PUT /api/admin/upload-part`, `POST /api/admin/complete-upload`, `POST /api/admin/abort-upload`
 - `PUT /api/upload-proxy` (thumbnail)
 - `GET /api/admin/shiurim`, `DELETE /api/admin/shiurim/:id`
@@ -43,9 +43,9 @@ verifies the RS256 signature against Google's JWKS and checks issuer, audience,
 expiry and the verified-email claim before trusting the email. `X-User-Email` is
 ignored everywhere — it used to be spoofable.
 
-Admin access on the library/upload routes needs the upload password plus a verified
-admin identity. Social admin actions (delete comment, ban) accept a verified admin
-identity or the optional `ADMIN_API_KEY` secret in `X-Admin-Key`.
+Admin access on the library/upload routes needs a verified admin Google identity
+(an address in `ADMIN_EMAILS`). Social admin actions (delete comment, ban) accept a
+verified admin identity or the optional `ADMIN_API_KEY` secret in `X-Admin-Key`.
 
 ## Bindings to create
 
@@ -75,7 +75,6 @@ CREATE TABLE IF NOT EXISTS posts (
 
 ## Variables and secrets
 
-- `UPLOAD_PASSWORD` (secret) — admin password for uploads
 - `ADMIN_EMAILS` — comma-separated admin Google addresses (default `joshuacalvert1@gmail.com`)
 - `GOOGLE_CLIENT_ID` — ID-token audience (defaults to the public web client id)
 - `ALLOWED_ORIGINS` — comma-separated origins; unset keeps `*`
@@ -87,7 +86,6 @@ CREATE TABLE IF NOT EXISTS posts (
 ```bash
 cd worker
 wrangler deploy            # bundles worker/index.js
-wrangler secret put UPLOAD_PASSWORD
 ```
 
 Recommended `wrangler.toml`:

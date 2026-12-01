@@ -1,4 +1,4 @@
-/**
+ /**
  * Beis Anytime — the single API worker.
  *
  * Deployed as `beis-api` (https://beis-api.beisanytime.workers.dev) and served to
@@ -27,7 +27,6 @@
  *   VIEWS_KV  LIKES_KV  COMMENTS_KV  USERS_KV  BANS_KV  UPLOAD_LOGS_KV (KV)
  *
  * Secrets / vars
- *   UPLOAD_PASSWORD   required for admin routes
  *   ADMIN_EMAILS      comma-separated admin Google addresses (default joshuacalvert1@gmail.com)
  *   GOOGLE_CLIENT_ID  ID-token audience (defaults to the public web client id)
  *   ALLOWED_ORIGINS   comma-separated origins; unset keeps "*"
@@ -165,21 +164,10 @@ const verifyGoogleIdToken = async (token, audience) => {
 };
 
 /**
- * Admin access for the library/upload routes: the upload password AND a verified
- * admin Google identity. Returns { ok: true, email, name } or { ok: false, status, error }.
+ * Admin access for the library/upload routes: a verified admin Google identity.
+ * Returns { ok: true, email, name } or { ok: false, status, error }.
  */
 const authenticateAdmin = async (request, env) => {
-  const expectedPassword = env && env.UPLOAD_PASSWORD;
-  if (!expectedPassword) {
-    console.error('UPLOAD_PASSWORD environment variable is not set');
-    return { ok: false, status: 500, error: 'Server is not configured for admin access' };
-  }
-
-  const password = request.headers.get('X-Upload-Password') || '';
-  if (!timingSafeEqual(password, expectedPassword)) {
-    return { ok: false, status: 401, error: 'Unauthorized' };
-  }
-
   const token = bearerToken(request);
   const payload = token
     ? await verifyGoogleIdToken(token, (env && env.GOOGLE_CLIENT_ID) || DEFAULT_GOOGLE_CLIENT_ID)
@@ -238,7 +226,7 @@ export default {
       "Access-Control-Allow-Origin": allowOrigin,
       "Vary": "Origin",
       "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Range, Authorization, X-User-Email, X-Admin-Key, X-Upload-Password, X-User-Name",
+      "Access-Control-Allow-Headers": "Content-Type, Range, Authorization, X-User-Email, X-Admin-Key, X-User-Name",
       "Access-Control-Expose-Headers": "Accept-Ranges, Content-Length, Content-Range, ETag, Content-Type",
     };
 
@@ -293,8 +281,8 @@ export default {
       return !!(expectedKey && timingSafeEqual(request.headers.get('X-Admin-Key') || '', expectedKey));
     };
 
-    // --- Helper: Verify upload password AND a verified admin Google identity ---
-    const verifyPassword = async (request) => {
+    // --- Helper: Verify a verified admin Google identity ---
+    const verifyAdminAccess = async (request) => {
       const result = await authenticateAdmin(request, env);
       if (!result.ok) {
         console.error(`Admin request rejected: ${result.error}`);
@@ -670,14 +658,14 @@ export default {
 
     // --- Route: GET /api/debug-r2 ---
     if (path === "/api/debug-r2" && method === "GET") {
-      if (!(await verifyPassword(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       const objects = await listAllKeys();
       return jsonResponse({ objects });
     }
 
     // --- Route: POST /api/admin/refresh-thumbnails ---
     if (path === "/api/admin/refresh-thumbnails" && method === "POST") {
-      if (!(await verifyPassword(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       const userEmail = await getIdentityEmail();
       if (!userEmail) return jsonResponse({ error: 'Google sign-in required' }, 401);
       try {
@@ -702,7 +690,7 @@ export default {
 
     // --- Route: POST /api/admin/cleanup-malformed-thumbnails ---
     if (path === "/api/admin/cleanup-malformed-thumbnails" && method === "POST") {
-      if (!(await verifyPassword(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       const userEmail = await getIdentityEmail();
       if (!userEmail) return jsonResponse({ error: 'Google sign-in required' }, 401);
       const objects = await listAllKeys("thumbnails/");
@@ -713,13 +701,13 @@ export default {
 
     // --- Route: GET /api/admin/shiurim ---
     if (path === "/api/admin/shiurim" && method === "GET") {
-      if (!(await verifyPassword(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       return handleAllShiurim();
     }
 
     // --- Route: DELETE /api/admin/shiurim/:id ---
     if (path.startsWith("/api/admin/shiurim/") && method === "DELETE") {
-      if (!(await verifyPassword(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       const id = decodeURIComponent(path.split("/").pop());
 
       if (/\.(mp4|mov|m4a|mp3)$/i.test(id)) {
@@ -803,7 +791,7 @@ export default {
     // --- Route: POST /api/admin/abort-upload ---
     // Releases a half-finished multipart upload instead of leaving orphaned parts.
     if (path === "/api/admin/abort-upload" && method === "POST") {
-      if (!(await verifyPassword(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       try {
         const { r2Key, uploadId } = await request.json();
         if (!r2Key || !uploadId) return jsonResponse({ error: 'Missing r2Key or uploadId' }, 400);
@@ -817,7 +805,7 @@ export default {
 
     // --- Route: POST /api/admin/prepare-upload ---
     if (path === "/api/admin/prepare-upload" && method === "POST") {
-      if (!(await verifyPassword(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       const claims = await getIdentity();
       const userEmail = claims && claims.email ? String(claims.email).toLowerCase() : null;
       if (!userEmail) return jsonResponse({ error: 'Google sign-in required' }, 401);
@@ -863,7 +851,7 @@ export default {
 
     // --- Route: PUT /api/admin/upload-part ---
     if (path === "/api/admin/upload-part" && method === "PUT") {
-      if (!(await verifyPassword(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       try {
         const r2Key = url.searchParams.get("key");
         const uploadId = url.searchParams.get("uploadId");
@@ -887,7 +875,7 @@ export default {
 
     // --- Route: POST /api/admin/complete-upload ---
     if (path === "/api/admin/complete-upload" && method === "POST") {
-      if (!(await verifyPassword(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       try {
         const { r2Key, uploadId, parts } = await request.json();
 
@@ -918,7 +906,7 @@ export default {
 
     // --- Route: PUT /api/upload-proxy ---
     if (path === "/api/upload-proxy" && method === "PUT") {
-      if (!(await verifyPassword(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       const key = url.searchParams.get("key");
       if (!key) return new Response("Missing key", { status: 400, headers: corsHeaders });
 
@@ -935,7 +923,7 @@ export default {
 
     // --- Route: GET /api/admin/upload-logs ---
     if (path === "/api/admin/upload-logs" && method === "GET") {
-      if (!(await verifyPassword(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       try {
         const limit = parseInt(url.searchParams.get('limit') || '50');
         const list = await env.UPLOAD_LOGS_KV.list({ prefix: 'upload:', limit });
