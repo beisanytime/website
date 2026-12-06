@@ -17,7 +17,9 @@ Library and media
 Admin (require a verified admin Google ID token)
 - `POST /api/admin/prepare-upload`, `PUT /api/admin/upload-part`, `POST /api/admin/complete-upload`, `POST /api/admin/abort-upload`
 - `PUT /api/upload-proxy` (thumbnail)
-- `GET /api/admin/shiurim`, `DELETE /api/admin/shiurim/:id`
+- `GET /api/admin/me` — whether the signed-in account is an admin
+- `GET /api/admin/shiurim`, `PUT /api/admin/shiurim/:id` `{ title, rabbi, date, description, tags[] }`, `DELETE /api/admin/shiurim/:id`
+- `GET /api/admin/admins`, `POST /api/admin/admins` `{ email }`, `DELETE /api/admin/admins/:email`
 - `POST /api/admin/refresh-thumbnails`, `POST /api/admin/cleanup-malformed-thumbnails`
 - `GET /api/admin/upload-logs`
 - `GET /api/debug-r2`
@@ -43,16 +45,20 @@ verifies the RS256 signature against Google's JWKS and checks issuer, audience,
 expiry and the verified-email claim before trusting the email. `X-User-Email` is
 ignored everywhere — it used to be spoofable.
 
-Admin access on the library/upload routes needs a verified admin Google identity
-(an address in `ADMIN_EMAILS`). Social admin actions (delete comment, ban) accept a
+Admin access on the library/upload routes needs a verified admin Google identity:
+either an address in `ADMIN_EMAILS` or an address appointed from the dashboard
+(stored in the D1 `admins` table). Social admin actions (delete comment, ban) accept a
 verified admin identity or the optional `ADMIN_API_KEY` secret in `X-Admin-Key`.
+
+Shiur edits are overrides stored in the D1 `shiur_metadata` table and merged into
+`/api/all-shiurim` and `/api/shiurim/id/:id` responses.
 
 ## Bindings to create
 
 | Binding | Type | Used for |
 | --- | --- | --- |
 | `NEW_VIDEO_BUCKET` | R2 | library videos and thumbnails |
-| `DB` | D1 | community posts (`posts` table) |
+| `DB` | D1 | community posts, admin team and shiur metadata |
 | `VIEWS_KV` | KV | view counts |
 | `LIKES_KV` | KV | likes per shiur |
 | `COMMENTS_KV` | KV | comments per shiur |
@@ -71,7 +77,27 @@ CREATE TABLE IF NOT EXISTS posts (
   content TEXT NOT NULL,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+CREATE TABLE IF NOT EXISTS admins (
+  email TEXT PRIMARY KEY,
+  added_by TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shiur_metadata (
+  id TEXT PRIMARY KEY,
+  title TEXT,
+  rabbi TEXT,
+  date TEXT,
+  description TEXT,
+  tags TEXT,
+  updated_by TEXT,
+  updated_at TEXT NOT NULL
+);
 ```
+
+The worker also creates the `admins` and `shiur_metadata` tables on first use, so an
+existing deployment does not need a migration step.
 
 ## Variables and secrets
 

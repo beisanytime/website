@@ -78,8 +78,56 @@ const getAdminEmails = (env) => {
   return emails.length ? emails : DEFAULT_ADMIN_EMAILS;
 };
 
-const isAdminEmail = (email, env) =>
-  typeof email === 'string' && getAdminEmails(env).includes(email.trim().toLowerCase());
+const isValidEmail = (email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+
+// Admins appointed from the dashboard live in D1. The env allow-list (ADMIN_EMAILS)
+// always keeps admin access and cannot be removed from the dashboard.
+let adminSchemaReady = null;
+
+const ensureAdminSchema = (env) => {
+  if (!env || !env.DB) return Promise.resolve();
+  if (!adminSchemaReady) {
+    adminSchemaReady = (async () => {
+      await env.DB.prepare(`CREATE TABLE IF NOT EXISTS admins (
+        email TEXT PRIMARY KEY,
+        added_by TEXT,
+        created_at TEXT NOT NULL
+      )`).run();
+      await env.DB.prepare(`CREATE TABLE IF NOT EXISTS shiur_metadata (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        rabbi TEXT,
+        date TEXT,
+        description TEXT,
+        tags TEXT,
+        updated_by TEXT,
+        updated_at TEXT NOT NULL
+      )`).run();
+    })().catch(error => {
+      adminSchemaReady = null;
+      throw error;
+    });
+  }
+  return adminSchemaReady;
+};
+
+const isAdminEmail = async (email, env) => {
+  if (typeof email !== 'string') return false;
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return false;
+  if (getAdminEmails(env).includes(normalized)) return true;
+  if (!env || !env.DB) return false;
+  try {
+    await ensureAdminSchema(env);
+    const row = await env.DB.prepare('SELECT email FROM admins WHERE email = ?')
+      .bind(normalized)
+      .first();
+    return !!row;
+  } catch (error) {
+    console.error('Unable to check appointed admins:', error);
+    return false;
+  }
+};
 
 // Constant-time-ish string compare so password checks do not leak length/prefix.
 const timingSafeEqual = (a, b) => {
@@ -177,7 +225,7 @@ const authenticateAdmin = async (request, env) => {
   }
 
   const email = String(payload.email).toLowerCase();
-  if (!isAdminEmail(email, env)) {
+  if (!(await isAdminEmail(email, env))) {
     return { ok: false, status: 403, error: 'This Google account is not an admin' };
   }
 
@@ -194,6 +242,53 @@ const getKVJson = async (kv, key) => {
 
 const putKVJson = async (kv, key, val) => {
   await kv.put(key, JSON.stringify(val));
+};
+
+// --- Shiur metadata overrides (D1) ------------------------------------------
+// The library itself is built from R2 filenames and the legacy KV worker, so edits
+// (title, speaker, date, description, tags) are stored as an override keyed by shiur id
+// and merged into every response that returns a shiur.
+
+const parseTags = (value) => {
+  if (Array.isArray(value)) return value.filter(tag => typeof tag === 'string');
+  if (typeof value !== 'string' || !value.trim()) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter(tag => typeof tag === 'string') : [];
+  } catch (error) {
+    return [];
+  }
+};
+
+const mergeShiurOverride = (shiur, override) => {
+  if (!shiur || !override) return shiur;
+  const merged = { ...shiur };
+  ['title', 'rabbi', 'date', 'description'].forEach(field => {
+    if (typeof override[field] === 'string' && override[field].trim()) {
+      merged[field] = override[field];
+    }
+  });
+  const tags = parseTags(override.tags);
+  if (tags.length) merged.tags = tags;
+  merged.edited = true;
+  return merged;
+};
+
+// Returns a Map of shiur id -> override row. Pass an id to load just one.
+const getShiurOverrides = async (env, id) => {
+  const overrides = new Map();
+  if (!env || !env.DB) return overrides;
+  try {
+    await ensureAdminSchema(env);
+    const statement = id
+      ? env.DB.prepare('SELECT * FROM shiur_metadata WHERE id = ?').bind(String(id))
+      : env.DB.prepare('SELECT * FROM shiur_metadata');
+    const { results } = await statement.all();
+    (results || []).forEach(row => overrides.set(String(row.id), row));
+  } catch (error) {
+    console.error('Unable to load shiur metadata:', error);
+  }
+  return overrides;
 };
 
 // Path segments arrive percent-encoded; KV keys are built from the decoded id so a
@@ -279,7 +374,7 @@ export default {
     // Social admin actions: a verified admin Google account, or the ADMIN_API_KEY secret.
     const isAdminRequest = async () => {
       const email = await getIdentityEmail();
-      if (email && isAdminEmail(email, env)) return true;
+      if (email && await isAdminEmail(email, env)) return true;
       const expectedKey = env.ADMIN_API_KEY;
       return !!(expectedKey && timingSafeEqual(request.headers.get('X-Admin-Key') || '', expectedKey));
     };
@@ -550,7 +645,7 @@ export default {
         const claims = await getIdentity();
         if (!claims || !claims.email) return { ok: false, response: json({ error: 'Google sign-in required' }, 401) };
         const email = String(claims.email).toLowerCase();
-        if (!isAdminEmail(email, env)) return { ok: false, response: json({ error: 'Not an admin account' }, 403) };
+        if (!(await isAdminEmail(email, env))) return { ok: false, response: json({ error: 'Not an admin account' }, 403) };
         return {
           ok: true,
           email,
@@ -702,16 +797,83 @@ export default {
       return jsonResponse({ deleted: malformed.length });
     }
 
+    // --- Route: GET /api/admin/me ---
+    // Lets the site decide which admin UI to show for the signed-in account.
+    if (path === "/api/admin/me" && method === "GET") {
+      const claims = await getIdentity();
+      if (!claims || !claims.email) return jsonResponse({ error: 'Google sign-in required' }, 401);
+      const email = String(claims.email).toLowerCase();
+      return jsonResponse({
+        admin: await isAdminEmail(email, env),
+        email,
+        name: claims.name || email,
+        picture: claims.picture || ''
+      });
+    }
+
     // --- Route: GET /api/admin/shiurim ---
     if (path === "/api/admin/shiurim" && method === "GET") {
       if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       return handleAllShiurim();
     }
 
+    // --- Route: PUT /api/admin/shiurim/:id ---
+    // Edits are overrides on top of the R2/legacy metadata.
+    if (path.startsWith("/api/admin/shiurim/") && method === "PUT") {
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!env.DB) return jsonResponse({ error: 'DB is not bound' }, 500);
+      const id = decodeURIComponent(path.split("/").pop());
+      if (!id) return jsonResponse({ error: 'Missing shiur id' }, 400);
+
+      let body;
+      try { body = await request.json(); } catch (e) { return jsonResponse({ error: 'Invalid JSON' }, 400); }
+
+      const text = (value, max) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
+      const title = text(body && body.title, 200);
+      const rabbi = text(body && body.rabbi, 120);
+      const date = text(body && body.date, 40);
+      const description = text(body && body.description, 5000);
+      const tags = Array.isArray(body && body.tags)
+        ? body.tags.filter(tag => typeof tag === 'string').map(tag => tag.trim().slice(0, 50)).filter(Boolean).slice(0, 20)
+        : [];
+
+      if (!title) return jsonResponse({ error: 'A title is required' }, 400);
+      if (!rabbi) return jsonResponse({ error: 'A speaker is required' }, 400);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return jsonResponse({ error: 'A valid date is required' }, 400);
+
+      const email = await getIdentityEmail();
+      try {
+        await ensureAdminSchema(env);
+        await env.DB.prepare(
+          `INSERT INTO shiur_metadata (id, title, rabbi, date, description, tags, updated_by, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             title = excluded.title,
+             rabbi = excluded.rabbi,
+             date = excluded.date,
+             description = excluded.description,
+             tags = excluded.tags,
+             updated_by = excluded.updated_by,
+             updated_at = excluded.updated_at`
+        ).bind(id, title, rabbi, date, description, JSON.stringify(tags), email || '', new Date().toISOString()).run();
+        return jsonResponse({ success: true, id });
+      } catch (err) {
+        return jsonResponse({ error: err.message }, 500);
+      }
+    }
+
     // --- Route: DELETE /api/admin/shiurim/:id ---
     if (path.startsWith("/api/admin/shiurim/") && method === "DELETE") {
       if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       const id = decodeURIComponent(path.split("/").pop());
+
+      // Drop the metadata override along with the shiur itself.
+      try {
+        await ensureAdminSchema(env);
+        await env.DB.prepare('DELETE FROM shiur_metadata WHERE id = ?').bind(id).run();
+      } catch (error) {
+        console.error('Unable to delete shiur metadata:', error);
+      }
 
       if (/\.(mp4|mov|m4a|mp3)$/i.test(id)) {
         // Delete from R2
@@ -728,6 +890,81 @@ export default {
         method: 'DELETE',
         headers: request.headers
       });
+    }
+
+    // --- Routes: admin team (list / appoint / remove) ---
+    if (path === "/api/admin/admins" && (method === "GET" || method === "POST")) {
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!env.DB) return jsonResponse({ error: 'DB is not bound' }, 500);
+
+      try {
+        await ensureAdminSchema(env);
+
+        if (method === "GET") {
+          const { results } = await env.DB.prepare(
+            'SELECT email, added_by, created_at FROM admins ORDER BY created_at ASC'
+          ).all();
+          const seen = new Set();
+          const admins = [];
+          getAdminEmails(env).forEach(email => {
+            if (seen.has(email)) return;
+            seen.add(email);
+            admins.push({ email, source: 'config' });
+          });
+          (results || []).forEach(row => {
+            const email = String(row.email || '').trim().toLowerCase();
+            if (!email || seen.has(email)) return;
+            seen.add(email);
+            admins.push({
+              email,
+              source: 'appointed',
+              addedBy: row.added_by || null,
+              createdAt: row.created_at || null
+            });
+          });
+          return jsonResponse({ admins });
+        }
+
+        let body;
+        try { body = await request.json(); } catch (e) { return jsonResponse({ error: 'Invalid JSON' }, 400); }
+        const email = typeof (body && body.email) === 'string' ? body.email.trim().toLowerCase() : '';
+        if (!email || !isValidEmail(email)) {
+          return jsonResponse({ error: 'Enter a valid email address' }, 400);
+        }
+        if (getAdminEmails(env).includes(email)) {
+          return jsonResponse({ error: 'That address is already an admin' }, 409);
+        }
+        const existing = await env.DB.prepare('SELECT email FROM admins WHERE email = ?').bind(email).first();
+        if (existing) return jsonResponse({ error: 'That address is already an admin' }, 409);
+
+        const addedBy = await getIdentityEmail();
+        await env.DB.prepare(
+          'INSERT INTO admins (email, added_by, created_at) VALUES (?, ?, ?)'
+        ).bind(email, addedBy || '', new Date().toISOString()).run();
+
+        return jsonResponse({ success: true, email }, 201);
+      } catch (err) {
+        return jsonResponse({ error: err.message }, 500);
+      }
+    }
+
+    // --- Route: DELETE /api/admin/admins/:email ---
+    if (path.startsWith("/api/admin/admins/") && method === "DELETE") {
+      if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!env.DB) return jsonResponse({ error: 'DB is not bound' }, 500);
+      const email = decodeURIComponent(path.split("/").pop()).trim().toLowerCase();
+      if (!email) return jsonResponse({ error: 'Missing email' }, 400);
+      if (getAdminEmails(env).includes(email)) {
+        return jsonResponse({ error: 'Admins from ADMIN_EMAILS cannot be removed here' }, 400);
+      }
+
+      try {
+        await ensureAdminSchema(env);
+        const result = await env.DB.prepare('DELETE FROM admins WHERE email = ?').bind(email).run();
+        return jsonResponse({ success: true, removed: (result.meta && result.meta.changes) > 0 });
+      } catch (err) {
+        return jsonResponse({ error: err.message }, 500);
+      }
     }
 
     // --- Route: GET /api/all-shiurim ---
@@ -752,8 +989,11 @@ export default {
           oldShiurim = [];
         }
 
-        // Merge results
-        const merged = [...r2Shiurim, ...oldShiurim];
+        // 3. Apply admin edits over the generated metadata
+        const overrides = await getShiurOverrides(env);
+        const merged = [...r2Shiurim, ...oldShiurim].map(shiur =>
+          shiur && shiur.id ? mergeShiurOverride(shiur, overrides.get(String(shiur.id))) : shiur
+        );
 
         // Sort by date descending
         merged.sort((a, b) => new Date(b.date) - new Date(a.date));
@@ -776,14 +1016,24 @@ export default {
       if (/\.(mp4|mov|m4a|mp3)$/i.test(id)) {
         const metadata = parseFilename(id);
         if (metadata) {
-          return jsonResponse(metadata);
+          const overrides = await getShiurOverrides(env, id);
+          return jsonResponse(mergeShiurOverride(metadata, overrides.get(id)));
         }
       }
 
-      // Fallback to Old Worker
-      return fetch(`${OLD_WORKER_URL}${path}`, {
+      // Fallback to Old Worker, with any admin edits applied to its response.
+      const legacyResponse = await fetch(`${OLD_WORKER_URL}${path}`, {
         headers: { ...request.headers, "Access-Control-Allow-Origin": "*" }
       });
+      if (!legacyResponse.ok) return legacyResponse;
+      try {
+        const legacy = await legacyResponse.clone().json();
+        if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) return legacyResponse;
+        const overrides = await getShiurOverrides(env, legacy.id || id);
+        return jsonResponse(mergeShiurOverride(legacy, overrides.get(String(legacy.id || id))));
+      } catch (error) {
+        return legacyResponse;
+      }
     }
 
     // ============================================================

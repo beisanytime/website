@@ -247,9 +247,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const COMMUNITY_API_URL = API_URL; // community feed (D1)
     const VIDEO_API_URL = API_URL;     // views / likes / comments
 
-    // Display-only allow-list. Authorization is enforced by the workers from a verified
-    // Google ID token (env.ADMIN_EMAILS); this only decides which UI to show.
-    const ADMIN_EMAILS = ['joshuacalvert1@gmail.com'];
+    // Admin status is resolved from the worker (/api/admin/me), which checks the verified
+    // Google identity against ADMIN_EMAILS and the admins appointed in the dashboard.
+    // This only decides which UI to show; every admin route re-checks it server-side.
+    let isAdmin = false;
 
     // --- State ---
     let allShiurimCache = [];
@@ -316,15 +317,63 @@ document.addEventListener('DOMContentLoaded', () => {
         return credential ? { Authorization: `Bearer ${credential}` } : {};
     };
 
-    // Admin access is the verified Google account alone: the worker checks the
-    // token's signed email against ADMIN_EMAILS.
-    const isAdminUser = () => !!currentUser && ADMIN_EMAILS.includes(currentUser.email);
+    const isAdminUser = () => isAdmin;
 
     // The stored profile outlives its Google ID token; renew before admin calls that need it.
     const ensureAdminCredential = async () => {
         if (!currentUser) return false;
         if (hasFreshCredential()) return true;
         return await refreshGoogleCredential();
+    };
+
+    const applyAdminNav = () => {
+        const adminLink = document.getElementById('adminLink');
+        const uploadLink = document.getElementById('uploadLink');
+        if (adminLink) adminLink.style.display = isAdmin ? 'flex' : 'none';
+        if (uploadLink) uploadLink.style.display = isAdmin ? 'flex' : 'none';
+    };
+
+    // Ask the worker whether the signed-in account is an admin (env allow-list or appointed).
+    const refreshAdminStatus = async () => {
+        if (!currentUser) {
+            isAdmin = false;
+            applyAdminNav();
+            return false;
+        }
+        const check = async () => {
+            const res = await fetch(`${MAIN_API_URL}/api/admin/me`, {
+                headers: getAuthHeaders(),
+                cache: 'no-store'
+            });
+            const data = res.ok ? await res.json().catch(() => null) : null;
+            return { status: res.status, data };
+        };
+        try {
+            let result = await check();
+            // A lapsed ID token must not hide the admin UI: renew once, then retry.
+            if (result.status === 401 && await refreshGoogleCredential()) {
+                result = await check();
+            }
+            isAdmin = !!(result.data && result.data.admin);
+        } catch (error) {
+            isAdmin = false;
+        }
+        applyAdminNav();
+        return isAdmin;
+    };
+
+    // Admin mutation that keeps the server's message so the UI can explain a rejection.
+    const adminRequest = async (endpoint, options = {}) => {
+        const headers = { ...options.headers, ...getAuthHeaders() };
+        if (currentUser) headers['X-User-Name'] = currentUser.name;
+        try {
+            const res = await fetch(`${MAIN_API_URL}${endpoint}`, { ...options, headers });
+            const data = await res.json().catch(() => null);
+            return { ok: res.ok, status: res.status, data };
+        } catch (error) {
+            console.error(error);
+            return { ok: false, status: 0, data: null };
+        }
     };
 
     // Authenticated fetch for admin endpoints (sends the Google ID token)
@@ -760,7 +809,7 @@ document.addEventListener('DOMContentLoaded', () => {
         },
 
         community: async () => {
-            const isAdmin = currentUser && ADMIN_EMAILS.includes(currentUser.email);
+            const canModerate = isAdminUser();
 
             contentArea.innerHTML = `
         <div class="feed-container">
@@ -772,7 +821,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 <button class="btn btn-secondary feed-refresh-btn" onclick="loadPage('community')"><i class="fas fa-sync"></i> Refresh</button>
             </div>
 
-            ${isAdmin ? `
+            ${canModerate ? `
             <div class="post-composer">
                 <div class="composer-header">
                     <img src="${escapeAttr(currentUser.picture)}" class="composer-avatar">
@@ -801,7 +850,7 @@ document.addEventListener('DOMContentLoaded', () => {
         </div>
     `;
 
-            if (isAdmin) {
+            if (canModerate) {
                 document.getElementById('postSubmitBtn').onclick = async () => {
                     const txt = document.getElementById('postInput').value.trim();
                     if (!txt) return;
@@ -854,7 +903,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     <span class="post-author">${escapeHtml(p.display_name)} <i class="fas fa-check-circle" style="color:var(--color-accent); font-size:0.75rem; margin-left:4px;" title="Verified Admin"></i></span>
                     <span class="post-time">${timeAgo(new Date(p.created_at * 1000))}</span>
                 </div>
-                ${(isAdmin) ? `
+                ${canModerate ? `
                     <button class="post-delete-btn" data-delete-post="${escapeAttr(p.id)}" title="Delete post"><i class="fas fa-trash-alt"></i></button>
                 ` : ''}
             </div>
@@ -1357,7 +1406,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         <div style="font-size:0.75rem; color:var(--text-muted);">${new Date(c.createdAt).toLocaleDateString()}</div>
                     </div>
                     <div class="comment-text" style="font-size:0.95rem;">${escapeHtml(c.text)}</div>
-                    ${(currentUser && ADMIN_EMAILS.includes(currentUser.email)) ? `
+                    ${isAdminUser() ? `
                         <button data-delete-comment="${escapeAttr(c.id)}" style="background:none; border:none; color:red; font-size:0.75rem; cursor:pointer; margin-top:8px;">Delete</button>
                     ` : ''}
                 </div>
@@ -1405,57 +1454,295 @@ document.addEventListener('DOMContentLoaded', () => {
 
         admin: async () => {
             if (!currentUser) return renderGoogleSignInPrompt('admin');
-            if (!isAdminUser()) return renderAdminDenied();
             if (!(await ensureAdminCredential())) return renderGoogleSignInPrompt('admin');
-            const [data, logs] = await Promise.all([
+            if (!(await refreshAdminStatus())) return renderAdminDenied();
+
+            const [shiurimData, logsData, adminsData] = await Promise.all([
                 fetchAdmin('/api/admin/shiurim'),
-                fetchAdmin('/api/admin/upload-logs?limit=200')
+                fetchAdmin('/api/admin/upload-logs?limit=200'),
+                fetchAdmin('/api/admin/admins')
             ]);
 
-            // Build map of filename -> most recent uploader
-            const uploaderMap = {};
-            if (logs && logs.length) {
-                for (const log of logs) {
-                    if (log.filename && !uploaderMap[log.filename]) {
-                        uploaderMap[log.filename] = log;
-                    }
-                }
-            }
+            const shiurim = Array.isArray(shiurimData) ? shiurimData : [];
+            const logs = Array.isArray(logsData) ? logsData : [];
+            const admins = adminsData && Array.isArray(adminsData.admins) ? adminsData.admins : [];
 
-            contentArea.innerHTML = `
-        <div class="flex-between" style="margin-bottom:24px; gap:12px; flex-wrap:wrap;">
-            <h1>Admin Dashboard</h1>
-            <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                <button class="btn btn-secondary" id="refreshThumbnailsBtn"><i class="fas fa-images"></i> Refresh All Thumbnails</button>
-                <button class="btn btn-primary" onclick="loadPage('upload')">Upload New</button>
-            </div>
-        </div>
-        <div id="thumbnailRefreshStatus" style="display:none; margin-bottom:20px; padding:12px 16px; border-radius:var(--radius-md); background:var(--bg-surface-hover); color:var(--text-muted);"></div>
-        <div style="background:var(--bg-surface-solid); border:1px solid var(--border-light); border-radius:var(--radius-md); overflow:hidden;">
-            ${data && data.length ? data.map(s => {
+            // Most recent upload per file, so library rows can show provenance.
+            const uploaderMap = {};
+            logs.forEach(log => {
+                if (log.filename && !uploaderMap[log.filename]) uploaderMap[log.filename] = log;
+            });
+
+            const speakers = new Set(shiurim
+                .map(s => (s.rabbi || '').toLowerCase().replace(/_/g, ' '))
+                .filter(Boolean));
+            const orderedLogs = logs.slice().sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+            const editedCount = shiurim.filter(s => s.edited).length;
+            const tagsOf = (shiur) => Array.isArray(shiur.tags) ? shiur.tags : [];
+
+            const forgetShiurCache = () => {
+                sessionStorage.removeItem('allShiurim');
+                allShiurimCache = [];
+            };
+
+            const statCard = (icon, value, label) => `
+                <div class="admin-stat">
+                    <div class="admin-stat-icon"><i class="fas ${icon}"></i></div>
+                    <div>
+                        <div class="admin-stat-value">${value}</div>
+                        <div class="admin-stat-label">${label}</div>
+                    </div>
+                </div>`;
+
+            const libraryRow = (s) => {
                 const uploader = uploaderMap[s.id];
-                const uploaderHtml = uploader
-                    ? `<div style="font-size:0.75rem; color:var(--text-muted); margin-top:2px;">Uploaded by ${escapeHtml(uploader.name)} (${escapeHtml(uploader.email)}) on ${new Date(uploader.timestamp).toLocaleDateString()}</div>`
-                    : '';
+                const thumb = s.thumbnailDataUrl || s.thumbnailUrl || '';
                 return `
-                <div style="padding:16px; border-bottom:1px solid var(--border-light); display:flex; justify-content:space-between; align-items:center;">
-                    <div style="display:flex; gap:12px; align-items:center;">
-                        <img src="${escapeAttr(s.thumbnailDataUrl || s.thumbnailUrl || '')}" alt="Thumbnail for ${escapeAttr(s.title)}" style="width:60px; height:34px; object-fit:cover; border-radius:var(--radius-sm);" onerror="this.style.visibility='hidden';">
-                        <div>
-                            <div style="font-weight:600;">${escapeHtml(s.title)}</div>
-                            <div style="font-size:0.8rem; color:var(--text-muted);">${escapeHtml(formatRabbiName(s.rabbi))}</div>
-                            ${uploaderHtml}
+                <div class="admin-row" data-shiur-row="${escapeAttr(s.id)}">
+                    <img class="admin-row-thumb" src="${escapeAttr(thumb)}" alt="" loading="lazy" onerror="this.style.visibility='hidden';">
+                    <div class="admin-row-main">
+                        <div class="admin-row-title">${escapeHtml(s.title || 'Untitled')}</div>
+                        <div class="admin-row-meta">
+                            <span>${escapeHtml(formatRabbiName(s.rabbi))}</span>
+                            <span>${s.date ? escapeHtml(new Date(s.date).toLocaleDateString()) : 'No date'}</span>
+                            ${s.edited ? '<span class="admin-badge admin-badge-edit">Edited</span>' : ''}
+                            ${uploader ? `<span>Uploaded by ${escapeHtml(uploader.name || uploader.email || 'unknown')}</span>` : ''}
                         </div>
                     </div>
-                    <button class="btn btn-secondary" style="padding:6px 12px; color:red; border-color:transparent;" data-del="${escapeAttr(s.id)}">Delete</button>
+                    <div class="admin-row-actions">
+                        <button class="btn btn-secondary admin-action-btn" data-edit="${escapeAttr(s.id)}"><i class="fas fa-pen"></i> Edit</button>
+                        <button class="btn btn-secondary admin-action-btn admin-danger" data-del="${escapeAttr(s.id)}" title="Delete shiur"><i class="fas fa-trash-alt"></i></button>
+                    </div>
                 </div>`;
-            }).join('') : '<div style="padding:20px;">No shiurim.</div>'}
+            };
+
+            contentArea.innerHTML = `
+        <div class="admin-hero">
+            <div>
+                <h1>Admin Dashboard</h1>
+                <p>Manage the library, your team and uploads from one place.</p>
+            </div>
+            <div class="admin-hero-actions">
+                <button class="btn btn-secondary" id="refreshThumbnailsBtn"><i class="fas fa-images"></i> Refresh Thumbnails</button>
+                <button class="btn btn-primary" onclick="loadPage('upload')"><i class="fas fa-upload"></i> Upload Shiur</button>
+            </div>
         </div>
+
+        <div class="admin-stats">
+            ${statCard('fa-photo-film', shiurim.length, 'Shiurim')}
+            ${statCard('fa-user-tie', speakers.size, 'Speakers')}
+            ${statCard('fa-cloud-arrow-up', logs.length, 'Uploads logged')}
+            ${statCard('fa-user-shield', admins.length, 'Admins')}
+        </div>
+
+        <div id="thumbnailRefreshStatus" class="admin-refresh-status" style="display:none;"></div>
+
+        <div class="admin-grid">
+            <section class="admin-panel">
+                <div class="admin-panel-head">
+                    <div>
+                        <h2>Library</h2>
+                        <p class="admin-panel-sub">${shiurim.length} shiurim${editedCount ? ` · ${editedCount} edited` : ''}</p>
+                    </div>
+                    <input type="search" id="adminLibrarySearch" class="admin-search" placeholder="Search title, speaker or file..." aria-label="Search shiurim">
+                </div>
+                <div id="adminLibraryList" class="admin-panel-body"></div>
+            </section>
+
+            <section class="admin-panel">
+                <div class="admin-panel-head">
+                    <div>
+                        <h2>Admin team</h2>
+                        <p class="admin-panel-sub">Appoint an admin by their Google email.</p>
+                    </div>
+                </div>
+                <form id="adminAddForm" class="admin-inline-form">
+                    <input type="email" id="adminEmailInput" placeholder="name@example.com" aria-label="Admin email" required>
+                    <button type="submit" class="btn btn-primary"><i class="fas fa-user-plus"></i> Appoint</button>
+                </form>
+                <div id="adminTeamList" class="admin-panel-body"></div>
+            </section>
+        </div>
+
+        <section class="admin-panel">
+            <div class="admin-panel-head">
+                <div>
+                    <h2>Recent uploads</h2>
+                    <p class="admin-panel-sub">The latest upload activity across the library.</p>
+                </div>
+            </div>
+            <div id="adminLogList" class="admin-panel-body"></div>
+        </section>
     `;
+
+            const libraryList = document.getElementById('adminLibraryList');
+            const teamList = document.getElementById('adminTeamList');
+            const logList = document.getElementById('adminLogList');
+
+            const renderLibrary = (query = '') => {
+                const q = query.trim().toLowerCase();
+                const filtered = shiurim.filter(s => !q || [s.title, s.rabbi, s.id]
+                    .filter(Boolean)
+                    .some(value => String(value).toLowerCase().includes(q)));
+                const visible = filtered.slice(0, 200);
+
+                libraryList.innerHTML = visible.length
+                    ? visible.map(libraryRow).join('') + (filtered.length > visible.length
+                        ? `<div class="admin-empty">Showing the first ${visible.length} of ${filtered.length} matches.</div>`
+                        : '')
+                    : '<div class="admin-empty">No shiurim match that search.</div>';
+
+                libraryList.querySelectorAll('[data-edit]').forEach(btn => {
+                    btn.onclick = () => {
+                        const shiur = shiurim.find(s => String(s.id) === btn.dataset.edit);
+                        if (shiur) openEditModal(shiur);
+                    };
+                });
+                libraryList.querySelectorAll('[data-del]').forEach(btn => {
+                    btn.onclick = async () => {
+                        if (!confirm('Delete this shiur and its thumbnail? This cannot be undone.')) return;
+                        const result = await adminRequest(`/api/admin/shiurim/${encodeURIComponent(btn.dataset.del)}`, { method: 'DELETE' });
+                        if (!result.ok) return showToast((result.data && result.data.error) || 'Could not delete this shiur', 'error');
+                        showToast('Shiur deleted');
+                        forgetShiurCache();
+                        loadPage('admin');
+                    };
+                });
+            };
+
+            const renderTeam = () => {
+                teamList.innerHTML = admins.length ? admins.map(admin => `
+                    <div class="admin-row admin-team-row">
+                        <div class="admin-team-avatar"><i class="fas fa-user-shield"></i></div>
+                        <div class="admin-row-main">
+                            <div class="admin-row-title">${escapeHtml(admin.email)}</div>
+                            <div class="admin-row-meta">
+                                <span class="admin-badge ${admin.source === 'config' ? 'admin-badge-owner' : ''}">${admin.source === 'config' ? 'Primary' : 'Appointed'}</span>
+                                ${admin.source === 'appointed' && admin.addedBy ? `<span>Added by ${escapeHtml(admin.addedBy)}</span>` : ''}
+                            </div>
+                        </div>
+                        ${admin.source === 'appointed'
+                            ? `<button class="btn btn-secondary admin-action-btn admin-danger" data-remove-admin="${escapeAttr(admin.email)}" title="Remove admin"><i class="fas fa-user-minus"></i></button>`
+                            : ''}
+                    </div>`).join('') : '<div class="admin-empty">No admins found.</div>';
+
+                teamList.querySelectorAll('[data-remove-admin]').forEach(btn => {
+                    btn.onclick = async () => {
+                        const email = btn.dataset.removeAdmin;
+                        if (!confirm(`Remove admin access for ${email}?`)) return;
+                        const result = await adminRequest(`/api/admin/admins/${encodeURIComponent(email)}`, { method: 'DELETE' });
+                        if (!result.ok) return showToast((result.data && result.data.error) || 'Could not remove this admin', 'error');
+                        showToast(`${email} is no longer an admin`);
+                        loadPage('admin');
+                    };
+                });
+            };
+
+            const openEditModal = (shiur) => {
+                const overlay = document.createElement('div');
+                overlay.className = 'share-modal-overlay';
+                overlay.innerHTML = `
+                    <div class="share-modal admin-edit-modal" role="dialog" aria-modal="true" aria-labelledby="editShiurTitle">
+                        <h3 id="editShiurTitle">Edit shiur</h3>
+                        <p class="admin-edit-id">${escapeHtml(shiur.id)}</p>
+                        <form id="editShiurForm" class="admin-form">
+                            <div><label for="editTitle">Title</label><input type="text" id="editTitle" maxlength="200" required value="${escapeAttr(shiur.title || '')}"></div>
+                            <div><label for="editRabbi">Speaker</label><input type="text" id="editRabbi" maxlength="120" required value="${escapeAttr(shiur.rabbi || '')}"></div>
+                            <div><label for="editDate">Date</label><input type="date" id="editDate" required value="${escapeAttr((shiur.date || '').slice(0, 10))}"></div>
+                            <div><label for="editDescription">Description</label><textarea id="editDescription" rows="4" maxlength="5000">${escapeHtml(shiur.description || '')}</textarea></div>
+                            <div><label for="editTags">Tags (comma separated)</label><input type="text" id="editTags" value="${escapeAttr(tagsOf(shiur).join(', '))}"></div>
+                            <div class="admin-form-actions">
+                                <button type="button" class="btn btn-secondary" data-cancel>Cancel</button>
+                                <button type="submit" class="btn btn-primary" id="editSaveBtn">Save changes</button>
+                            </div>
+                        </form>
+                    </div>`;
+                document.body.appendChild(overlay);
+
+                const close = () => overlay.remove();
+                overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
+                overlay.querySelector('[data-cancel]').onclick = close;
+                const onKey = (event) => {
+                    if (event.key === 'Escape') {
+                        close();
+                        document.removeEventListener('keydown', onKey);
+                    }
+                };
+                document.addEventListener('keydown', onKey);
+
+                overlay.querySelector('#editShiurForm').onsubmit = async (event) => {
+                    event.preventDefault();
+                    const saveBtn = overlay.querySelector('#editSaveBtn');
+                    saveBtn.disabled = true;
+                    saveBtn.textContent = 'Saving...';
+
+                    const result = await adminRequest(`/api/admin/shiurim/${encodeURIComponent(shiur.id)}`, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            title: overlay.querySelector('#editTitle').value,
+                            rabbi: overlay.querySelector('#editRabbi').value,
+                            date: overlay.querySelector('#editDate').value,
+                            description: overlay.querySelector('#editDescription').value,
+                            tags: overlay.querySelector('#editTags').value.split(',').map(t => t.trim()).filter(Boolean)
+                        })
+                    });
+
+                    if (!result.ok) {
+                        saveBtn.disabled = false;
+                        saveBtn.textContent = 'Save changes';
+                        showToast((result.data && result.data.error) || 'Could not save changes', 'error');
+                        return;
+                    }
+
+                    close();
+                    showToast('Shiur updated');
+                    forgetShiurCache();
+                    loadPage('admin');
+                };
+            };
+
+            logList.innerHTML = orderedLogs.length ? orderedLogs.slice(0, 8).map(log => `
+                <div class="admin-row admin-log-row">
+                    <div class="admin-team-avatar"><i class="fas fa-cloud-arrow-up"></i></div>
+                    <div class="admin-row-main">
+                        <div class="admin-row-title">${escapeHtml(log.filename || 'Unknown file')}</div>
+                        <div class="admin-row-meta">
+                            <span>${escapeHtml(log.name || log.email || 'Unknown')}</span>
+                            <span>${log.timestamp ? escapeHtml(new Date(log.timestamp).toLocaleString()) : ''}</span>
+                        </div>
+                    </div>
+                </div>`).join('') : '<div class="admin-empty">No uploads logged yet.</div>';
+
+            document.getElementById('adminAddForm').onsubmit = async (event) => {
+                event.preventDefault();
+                const input = document.getElementById('adminEmailInput');
+                const email = input.value.trim();
+                if (!email) return;
+
+                const result = await adminRequest('/api/admin/admins', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email })
+                });
+                if (!result.ok) {
+                    showToast((result.data && result.data.error) || 'Could not appoint this admin', 'error');
+                    return;
+                }
+                input.value = '';
+                showToast(`${email} can now manage the library`);
+                loadPage('admin');
+            };
+
+            const searchBox = document.getElementById('adminLibrarySearch');
+            if (searchBox) searchBox.oninput = () => renderLibrary(searchBox.value);
+            renderLibrary();
+            renderTeam();
+
             const refreshButton = document.getElementById('refreshThumbnailsBtn');
             const refreshStatus = document.getElementById('thumbnailRefreshStatus');
             if (refreshButton) refreshButton.onclick = async () => {
-                const allVideos = (data || []).filter(video => {
+                const allVideos = shiurim.filter(video => {
                     const key = video.id || '';
                     return video.playbackUrl && !key.toLowerCase().startsWith('thumbnails/') && /\.(mp4|mov|m4v)$/i.test(key);
                 });
@@ -1479,7 +1766,6 @@ document.addEventListener('DOMContentLoaded', () => {
                                 headers: {
                                     'Content-Type': 'application/json',
                                     ...getAuthHeaders(),
-                                    'X-User-Email': currentUser.email,
                                     'X-User-Name': currentUser.name
                                 },
                                 body: JSON.stringify({ key: video.id, thumbnail: frame })
@@ -1504,19 +1790,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     ? 'No supported video files were found.'
                     : `Finished: ${completed} refreshed${failed ? `, ${failed} skipped (unreadable or unavailable)` : ''}.`;
                 refreshButton.disabled = false;
-                sessionStorage.removeItem('allShiurim');
-                allShiurimCache = [];
+                forgetShiurCache();
                 await loadPage('admin');
             };
-
-            contentArea.querySelectorAll('[data-del]').forEach(b => {
-                b.onclick = async () => {
-                    if (confirm('Delete?')) {
-                        await fetchAdmin(`/api/admin/shiurim/${b.dataset.del}`, { method: 'DELETE' });
-                        loadPage('admin');
-                    }
-                }
-            });
         },
 
         upload: async () => {
@@ -1962,10 +2238,10 @@ document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('menuLoggedIn').style.display = 'block';
         document.getElementById('menuUserName').textContent = currentUser.name;
 
-        if (ADMIN_EMAILS && ADMIN_EMAILS.includes(currentUser.email)) {
-            document.getElementById('adminLink').style.display = 'flex';
-            document.getElementById('uploadLink').style.display = 'flex';
-        }
+        // The worker decides admin access; refresh the cached flag and the menu links.
+        isAdmin = false;
+        applyAdminNav();
+        refreshAdminStatus();
     });
 
     // Boot
