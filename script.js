@@ -53,6 +53,11 @@ window.handleCredentialResponse = (response) => {
         localStorage.setItem('googleUser', JSON.stringify(user));
         // The raw ID token is what the workers verify; the stored user object is display data only.
         localStorage.setItem('googleCredential', response.credential);
+        // Google ID tokens last about an hour. Remember when it lapses so the app can renew
+        // it silently instead of asking for a fresh sign-in on the next upload.
+        localStorage.setItem('googleCredentialExp', String(
+            typeof payload.exp === 'number' ? payload.exp * 1000 : 0
+        ));
         window.dispatchEvent(new CustomEvent('google-signin-success', { detail: user }));
     } catch (error) {
         console.error('Google sign-in failed:', error);
@@ -68,7 +73,9 @@ const initializeGoogleSignIn = () => {
         window.google.accounts.id.initialize({
             client_id: GOOGLE_CLIENT_ID,
             callback: window.handleCredentialResponse,
-            auto_select: false,
+            // Lets Google re-issue an ID token for an already-approved browser account
+            // without a click, which keeps the session alive across visits.
+            auto_select: true,
             cancel_on_tap_outside: true,
             itp_support: true
         });
@@ -134,6 +141,84 @@ const showSignInModal = () => {
 };
 
 window.addEventListener('google-signin-success', closeSignInModal);
+
+// --- Session renewal ---------------------------------------------------------------
+// The signed-in profile lives in localStorage, but its ID token expires after about an
+// hour. These helpers read the token's exp claim and ask Google for a new token without
+// making the user sign in again (One Tap auto-select).
+const credentialExpiryMs = (credential) => {
+    try {
+        const payload = JSON.parse(decodeBase64Url(credential.split('.')[1]));
+        return typeof payload.exp === 'number' ? payload.exp * 1000 : 0;
+    } catch (error) {
+        return 0;
+    }
+};
+
+const hasFreshCredential = () => {
+    const credential = localStorage.getItem('googleCredential');
+    if (!credential) return false;
+    const exp = Number(localStorage.getItem('googleCredentialExp')) || credentialExpiryMs(credential);
+    // Renew a minute early so a token cannot expire halfway through an upload.
+    return !exp || exp - Date.now() > 60 * 1000;
+};
+
+let googleReadyPromise = null;
+const whenGoogleReady = () => {
+    if (!googleReadyPromise) {
+        googleReadyPromise = new Promise((resolve) => {
+            const startedAt = Date.now();
+            const check = () => {
+                if (initializeGoogleSignIn()) return resolve(true);
+                if (Date.now() - startedAt > 5000) return resolve(false);
+                setTimeout(check, 200);
+            };
+            check();
+        });
+    }
+    return googleReadyPromise;
+};
+
+let silentCredentialPromise = null;
+// Resolves true once a fresh token is stored. False means Google has no session to renew
+// from, so the user has to sign in explicitly.
+const refreshGoogleCredential = () => {
+    if (hasFreshCredential()) return Promise.resolve(true);
+    if (silentCredentialPromise) return silentCredentialPromise;
+
+    silentCredentialPromise = (async () => {
+        if (!(await whenGoogleReady())) return false;
+
+        return await new Promise((resolve) => {
+            let settled = false;
+            let timer = null;
+
+            const finish = (ok) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                window.removeEventListener('google-signin-success', onSuccess);
+                resolve(ok);
+            };
+            const onSuccess = () => finish(true);
+
+            window.addEventListener('google-signin-success', onSuccess);
+            timer = setTimeout(() => finish(false), 6000);
+
+            try {
+                window.google.accounts.id.prompt((notification) => {
+                    if (notification.isNotDisplayed && notification.isNotDisplayed()) finish(false);
+                    else if (notification.isSkippedMoment && notification.isSkippedMoment()) finish(false);
+                    else if (notification.isDismissedMoment && notification.isDismissedMoment()) finish(false);
+                });
+            } catch (error) {
+                finish(false);
+            }
+        });
+    })().finally(() => { silentCredentialPromise = null; });
+
+    return silentCredentialPromise;
+};
 
 const startGoogleSignIn = () => {
     const globalMenu = document.getElementById('globalMenu');
@@ -235,13 +320,24 @@ document.addEventListener('DOMContentLoaded', () => {
     // token's signed email against ADMIN_EMAILS.
     const isAdminUser = () => !!currentUser && ADMIN_EMAILS.includes(currentUser.email);
 
+    // The stored profile outlives its Google ID token; renew before admin calls that need it.
+    const ensureAdminCredential = async () => {
+        if (!currentUser) return false;
+        if (hasFreshCredential()) return true;
+        return await refreshGoogleCredential();
+    };
+
     // Authenticated fetch for admin endpoints (sends the Google ID token)
-    const fetchAdmin = async (endpoint, options = {}) => {
+    const fetchAdmin = async (endpoint, options = {}, retried = false) => {
         const headers = { ...options.headers, ...getAuthHeaders() };
         if (currentUser) headers['X-User-Name'] = currentUser.name;
         try {
             const res = await fetch(`${MAIN_API_URL}${endpoint}`, { ...options, headers });
             if (res.status === 401) {
+                // The token lapsed: renew it silently and retry instead of demanding a sign-in.
+                if (!retried && await refreshGoogleCredential()) {
+                    return fetchAdmin(endpoint, options, true);
+                }
                 renderGoogleSignInPrompt('admin');
                 return null;
             }
@@ -257,12 +353,65 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Upload multipart chunks concurrently, but keep a bounded number of requests active.
     // R2 completion still requires every part in ascending part-number order.
-    const uploadMultipartParts = async ({ file, r2Key, uploadId, headers, concurrency = 4, onProgress }) => {
-        const CHUNK_SIZE = 10 * 1024 * 1024;
-        const totalParts = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    // Bigger parts mean fewer Worker invocations and round trips per gigabyte, and more
+    // parts in flight keeps the uplink busy, so a long video spends its time transferring
+    // instead of waiting. A part that fails is retried on its own rather than throwing away
+    // the whole upload.
+    const UPLOAD_CHUNK_SIZE = 25 * 1024 * 1024; // 25 MB; R2 parts must be >= 5 MB
+    const UPLOAD_CONCURRENCY = 6;
+    const UPLOAD_PART_RETRIES = 3;
+
+    const uploadMultipartParts = async ({ file, r2Key, uploadId, headers, concurrency = UPLOAD_CONCURRENCY, onProgress }) => {
+        const totalParts = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_SIZE));
         const uploadedParts = new Array(totalParts);
         let nextPartIndex = 0;
         let completedParts = 0;
+
+        const uploadPart = async (partNumber, chunk) => {
+            const partURL = `${MAIN_API_URL}/api/admin/upload-part?key=${encodeURIComponent(r2Key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`;
+            let lastError = null;
+
+            for (let attempt = 0; attempt <= UPLOAD_PART_RETRIES; attempt += 1) {
+                if (attempt > 0) {
+                    await new Promise(resolve => setTimeout(resolve, 500 * attempt));
+                }
+                // Rebuild auth each attempt so a token renewed mid-upload is picked up.
+                try {
+                    const partResponse = await fetch(partURL, {
+                        method: 'PUT',
+                        body: chunk,
+                        headers: { ...headers, ...getAuthHeaders() }
+                    });
+                    let partData = null;
+                    try { partData = await partResponse.json(); } catch { /* non-JSON error body */ }
+
+                    const error = new Error(partData && partData.error
+                        ? partData.error
+                        : `Failed to upload part ${partNumber} (HTTP ${partResponse.status})`);
+
+                    if (partResponse.status === 401) {
+                        // The session lapsed during a long upload: renew, then retry this part.
+                        if (await refreshGoogleCredential()) continue;
+                        throw error;
+                    }
+
+                    if (partResponse.ok && partData && !partData.error && partData.etag) {
+                        return { partNumber: partData.partNumber, etag: partData.etag };
+                    }
+
+                    // Only server/network-style failures are worth another attempt.
+                    const retryable = partResponse.status >= 500
+                        || partResponse.status === 408
+                        || partResponse.status === 429;
+                    if (!retryable) throw error;
+                    lastError = error;
+                } catch (error) {
+                    lastError = error;
+                }
+            }
+
+            throw lastError || new Error(`Failed to upload part ${partNumber}`);
+        };
 
         const uploadNextPart = async () => {
             while (true) {
@@ -271,28 +420,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 const partNumber = partIndex + 1;
                 const chunk = file.slice(
-                    partIndex * CHUNK_SIZE,
-                    Math.min((partIndex + 1) * CHUNK_SIZE, file.size)
+                    partIndex * UPLOAD_CHUNK_SIZE,
+                    Math.min((partIndex + 1) * UPLOAD_CHUNK_SIZE, file.size)
                 );
-                const partURL = `${MAIN_API_URL}/api/admin/upload-part?key=${encodeURIComponent(r2Key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`;
-                const partResponse = await fetch(partURL, {
-                    method: 'PUT',
-                    body: chunk,
-                    headers
-                });
-                let partData = null;
-                try { partData = await partResponse.json(); } catch { /* non-JSON error body */ }
 
-                if (!partResponse.ok || !partData || partData.error || !partData.etag) {
-                    throw new Error(partData && partData.error
-                        ? partData.error
-                        : `Failed to upload part ${partNumber} (HTTP ${partResponse.status})`);
-                }
-
-                uploadedParts[partIndex] = {
-                    partNumber: partData.partNumber,
-                    etag: partData.etag
-                };
+                uploadedParts[partIndex] = await uploadPart(partNumber, chunk);
                 completedParts += 1;
                 if (onProgress) onProgress(completedParts, totalParts);
             }
@@ -1274,6 +1406,7 @@ document.addEventListener('DOMContentLoaded', () => {
         admin: async () => {
             if (!currentUser) return renderGoogleSignInPrompt('admin');
             if (!isAdminUser()) return renderAdminDenied();
+            if (!(await ensureAdminCredential())) return renderGoogleSignInPrompt('admin');
             const [data, logs] = await Promise.all([
                 fetchAdmin('/api/admin/shiurim'),
                 fetchAdmin('/api/admin/upload-logs?limit=200')
@@ -1389,22 +1522,30 @@ document.addEventListener('DOMContentLoaded', () => {
         upload: async () => {
             if (!currentUser) return renderGoogleSignInPrompt('upload');
             if (!isAdminUser()) return renderAdminDenied();
+            if (!(await ensureAdminCredential())) return renderGoogleSignInPrompt('upload');
 
-            // Get existing rabbis for the datalist
+            // Speakers come from the existing library; only an admin may add a new one.
             const data = await getAllShiurim();
             const existingRabbis = [...new Set(data.map(s => s.rabbi).filter(r => r && r.toLowerCase() !== 'time4mishna'))];
+            if (!existingRabbis.some(r => r.toLowerCase() === 'guests')) existingRabbis.push('guests');
+            existingRabbis.sort((a, b) => formatRabbiName(a).localeCompare(formatRabbiName(b)));
+            const canAddSpeaker = isAdminUser();
 
             contentArea.innerHTML = `
         <div style="max-width:600px; margin:0 auto; background:var(--bg-surface-solid); padding:32px; border-radius:var(--radius-lg); border:1px solid var(--border-light);">
             <h2 style="margin-bottom:24px;">Upload Shiur</h2>
             <form id="upForm" style="display:grid; gap:16px;">
                 <div>
-                    <label>Speaker</label>
-                    <input type="text" id="rabbi" list="rabbi-list" placeholder="e.g. Rabbi Hartman" required>
-                    <datalist id="rabbi-list">
-                        ${existingRabbis.map(r => `<option value="${escapeAttr(r)}">`).join('')}
-                        <option value="guests">Guest Speakers</option>
-                    </datalist>
+                    <label for="rabbi">Speaker</label>
+                    <select id="rabbi" required>
+                        ${existingRabbis.map(r => `<option value="${escapeAttr(r)}">${escapeHtml(formatRabbiName(r))}</option>`).join('')}
+                        ${canAddSpeaker ? `<option value="__new__">+ Add a new speaker…</option>` : ''}
+                    </select>
+                    ${canAddSpeaker ? `
+                    <div id="newRabbiWrap" class="hidden" style="margin-top:10px;">
+                        <label for="newRabbi">New Speaker Name</label>
+                        <input type="text" id="newRabbi" placeholder="e.g. Rabbi Hartman">
+                    </div>` : ''}
                 </div>
                 <div><label>Title</label><input type="text" id="title" required></div>
                 <div><label>Date</label><input type="date" id="date" required></div>
@@ -1417,6 +1558,17 @@ document.addEventListener('DOMContentLoaded', () => {
             const form = document.getElementById('upForm');
             const fInput = document.getElementById('fInput');
             const vidP = document.getElementById('vidP');
+            const rabbiSelect = document.getElementById('rabbi');
+            const newRabbiWrap = document.getElementById('newRabbiWrap');
+
+            if (newRabbiWrap) {
+                rabbiSelect.onchange = () => {
+                    const adding = rabbiSelect.value === '__new__';
+                    newRabbiWrap.classList.toggle('hidden', !adding);
+                    if (!adding) document.getElementById('newRabbi').value = '';
+                    if (adding) document.getElementById('newRabbi').focus();
+                };
+            }
 
             fInput.onchange = (e) => {
                 if (e.target.files[0]) {
@@ -1445,6 +1597,15 @@ document.addEventListener('DOMContentLoaded', () => {
                     const file = fInput.files[0];
                     if (!capturedThumbnailDataUrl) throw new Error('Capture thumbnail first');
 
+                    const speaker = rabbiSelect.value === '__new__'
+                        ? (document.getElementById('newRabbi')?.value.trim() || '')
+                        : rabbiSelect.value;
+                    if (!speaker) throw new Error('Choose a speaker or enter a new one');
+                    if (!(await ensureAdminCredential())) {
+                        renderGoogleSignInPrompt('upload');
+                        return;
+                    }
+
                     const authHeaders = {
                         ...getAuthHeaders(),
                         'X-User-Email': currentUser.email,
@@ -1457,7 +1618,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         headers: { 'Content-Type': 'application/json', ...authHeaders },
                         body: JSON.stringify({
                             title: document.getElementById('title').value,
-                            rabbi: document.getElementById('rabbi').value,
+                            rabbi: speaker,
                             date: document.getElementById('date').value,
                             fileName: file.name
                         })
@@ -1518,9 +1679,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
         },
 
-        upload_time4mishna: () => {
+        upload_time4mishna: async () => {
             if (!currentUser) return renderGoogleSignInPrompt('upload_time4mishna');
             if (!isAdminUser()) return renderAdminDenied();
+            if (!(await ensureAdminCredential())) return renderGoogleSignInPrompt('upload_time4mishna');
             contentArea.innerHTML = `
         <div style="max-width:600px; margin:0 auto; background:var(--bg-surface-solid); padding:32px; border-radius:var(--radius-lg); border:1px solid var(--border-light);">
             <div class="flex-between" style="margin-bottom:24px;">
@@ -1547,6 +1709,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 try {
                     const file = fInput.files[0];
                     if (!file) throw new Error('No file selected');
+                    if (!(await ensureAdminCredential())) {
+                        renderGoogleSignInPrompt('upload_time4mishna');
+                        return;
+                    }
 
                     const authHeaders = {
                         ...getAuthHeaders(),
@@ -1770,6 +1936,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('signOutBtn').onclick = () => {
         localStorage.removeItem('googleUser');
         localStorage.removeItem('googleCredential');
+        localStorage.removeItem('googleCredentialExp');
         currentUser = null;
         if (window.google?.accounts?.id) window.google.accounts.id.disableAutoSelect();
         window.location.reload();
@@ -1809,6 +1976,9 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch {
             localStorage.removeItem('googleUser');
         }
+        // The profile outlives its one-hour token, so renew it in the background now
+        // rather than making the user sign in again on the next upload.
+        if (!hasFreshCredential()) refreshGoogleCredential();
     }
 
     applyTheme(localStorage.getItem('theme') || 'light');

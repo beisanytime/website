@@ -227,6 +227,9 @@ export default {
       "Vary": "Origin",
       "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Range, Authorization, X-User-Email, X-Admin-Key, X-User-Name",
+      // Every upload part is its own URL, so each one preflights. Letting browsers cache
+      // the preflight removes an extra round trip before each 25 MB part.
+      "Access-Control-Max-Age": "7200",
       "Access-Control-Expose-Headers": "Accept-Ranges, Content-Length, Content-Range, ETag, Content-Type",
     };
 

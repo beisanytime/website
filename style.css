@@ -132,6 +132,11 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .nav-badge-mobile { position: absolute; top: -3px; right: -7px; width: 7px; height: 7px; background: var(--color-danger); border-radius: 50%; }
 .main-viewport { width: 100%; margin-left: 0; padding: calc(var(--header-h) + 36px) 44px 64px; }
 .page-container { max-width: var(--container-max); margin: 0 auto; animation: fadeIn .3s ease both; }
+.site-footer { max-width: var(--container-max); margin: 56px auto 0; padding-top: 24px; border-top: 1px solid var(--border-light); color: var(--text-muted); font-size: .8125rem; text-align: center; }
+.site-footer p { margin: 0; }
+.site-footer i { margin-right: 6px; opacity: .8; }
+.site-footer a { color: var(--color-accent); text-decoration: none; font-weight: 500; }
+.site-footer a:hover { text-decoration: underline; }
 
 /* --------------------------------------------------------------------------
    Typography
@@ -360,7 +365,7 @@ label { display: block; margin-bottom: 6px; color: var(--text-muted); font-size:
 /* --------------------------------------------------------------------------
    Cinema mode
    -------------------------------------------------------------------------- */
-.cinema-mode .site-header, .cinema-mode .bottom-nav { display: none !important; }
+.cinema-mode .site-header, .cinema-mode .bottom-nav, .cinema-mode .site-footer { display: none !important; }
 .cinema-mode .main-viewport { margin-left: 0 !important; padding: 0 !important; background: #000 !important; }
 .cinema-mode .main-video-column { max-width: 1200px; margin: 0 auto; padding-top: 40px; }
 .cinema-mode .video-container { border: 0; border-radius: 0; box-shadow: none; }
