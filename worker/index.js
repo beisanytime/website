@@ -970,6 +970,9 @@ export default {
     // --- Route: GET /api/all-shiurim ---
     async function handleAllShiurim() {
       try {
+        // Admin edits are a single D1 read; start it alongside the network work.
+        const overridesPromise = getShiurOverrides(env);
+
         // 1. Fetch from Old Worker (Parallel)
         const oldPromise = fetch(`${OLD_WORKER_URL}/api/all-shiurim`).then(r => r.ok ? r.json() : []);
 
@@ -990,7 +993,7 @@ export default {
         }
 
         // 3. Apply admin edits over the generated metadata
-        const overrides = await getShiurOverrides(env);
+        const overrides = await overridesPromise;
         const merged = [...r2Shiurim, ...oldShiurim].map(shiur =>
           shiur && shiur.id ? mergeShiurOverride(shiur, overrides.get(String(shiur.id))) : shiur
         );
@@ -1178,12 +1181,15 @@ export default {
     if (path === "/api/admin/upload-logs" && method === "GET") {
       if (!(await verifyAdminAccess(request))) return jsonResponse({ error: 'Unauthorized' }, 401);
       try {
-        const limit = parseInt(url.searchParams.get('limit') || '50');
+        const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') || '50') || 50, 1), 500);
         const list = await env.UPLOAD_LOGS_KV.list({ prefix: 'upload:', limit });
+        // Read the entries concurrently. One get() after another made the dashboard wait
+        // on a separate KV round trip for every log line.
+        const values = await Promise.all(list.keys.map(key => env.UPLOAD_LOGS_KV.get(key.name)));
         const logs = [];
-        for (const key of list.keys) {
-          const value = await env.UPLOAD_LOGS_KV.get(key.name);
-          if (value) logs.push(JSON.parse(value));
+        for (const value of values) {
+          if (!value) continue;
+          try { logs.push(JSON.parse(value)); } catch (error) { /* skip a malformed log entry */ }
         }
         logs.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
         return jsonResponse(logs);

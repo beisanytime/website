@@ -377,21 +377,24 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     // Authenticated fetch for admin endpoints (sends the Google ID token)
+    // `silent` suppresses the 401/403 screens so a batch of parallel admin requests does
+    // not each rewrite the page while the caller is still deciding what to show.
     const fetchAdmin = async (endpoint, options = {}, retried = false) => {
-        const headers = { ...options.headers, ...getAuthHeaders() };
+        const { silent = false, ...fetchOptions } = options;
+        const headers = { ...fetchOptions.headers, ...getAuthHeaders() };
         if (currentUser) headers['X-User-Name'] = currentUser.name;
         try {
-            const res = await fetch(`${MAIN_API_URL}${endpoint}`, { ...options, headers });
+            const res = await fetch(`${MAIN_API_URL}${endpoint}`, { ...fetchOptions, headers });
             if (res.status === 401) {
                 // The token lapsed: renew it silently and retry instead of demanding a sign-in.
                 if (!retried && await refreshGoogleCredential()) {
                     return fetchAdmin(endpoint, options, true);
                 }
-                renderGoogleSignInPrompt('admin');
+                if (!silent) renderGoogleSignInPrompt('admin');
                 return null;
             }
             if (res.status === 403) {
-                renderAdminDenied();
+                if (!silent) renderAdminDenied();
                 return null;
             }
             if (!res.ok) throw new Error('API Error');
@@ -1455,13 +1458,90 @@ document.addEventListener('DOMContentLoaded', () => {
         admin: async () => {
             if (!currentUser) return renderGoogleSignInPrompt('admin');
             if (!(await ensureAdminCredential())) return renderGoogleSignInPrompt('admin');
+            // Start the panels alongside the admin check so the slowest one (the upload
+            // log) is not queued behind it. The server re-checks admin access on each
+            // request, and the denied screen below is the single verdict.
+            const dashboardData = Promise.all([
+                fetchAdmin('/api/admin/shiurim', { silent: true }),
+                fetchAdmin('/api/admin/upload-logs?limit=200', { silent: true }),
+                fetchAdmin('/api/admin/admins', { silent: true })
+            ]);
+
             if (!(await refreshAdminStatus())) return renderAdminDenied();
 
-            const [shiurimData, logsData, adminsData] = await Promise.all([
-                fetchAdmin('/api/admin/shiurim'),
-                fetchAdmin('/api/admin/upload-logs?limit=200'),
-                fetchAdmin('/api/admin/admins')
-            ]);
+            const statCard = (icon, label, statKey) => `
+                <div class="admin-stat">
+                    <div class="admin-stat-icon"><i class="fas ${icon}"></i></div>
+                    <div>
+                        <div class="admin-stat-value" data-stat="${statKey}">–</div>
+                        <div class="admin-stat-label">${label}</div>
+                    </div>
+                </div>`;
+
+            const loadingRow = (label) => `<div class="admin-empty"><i class="fas fa-spinner fa-spin"></i> Loading ${label}…</div>`;
+
+            // Paint the shell first, then fill it in. Waiting for the library, team and
+            // upload log before drawing anything made the page look frozen.
+            contentArea.innerHTML = `
+        <div class="admin-hero">
+            <div>
+                <h1>Admin Dashboard</h1>
+                <p>Manage the library, your team and uploads from one place.</p>
+            </div>
+            <div class="admin-hero-actions">
+                <button class="btn btn-secondary" id="refreshThumbnailsBtn"><i class="fas fa-images"></i> Refresh Thumbnails</button>
+                <button class="btn btn-primary" onclick="loadPage('upload')"><i class="fas fa-upload"></i> Upload Shiur</button>
+            </div>
+        </div>
+
+        <div class="admin-stats">
+            ${statCard('fa-photo-film', 'Shiurim', 'shiurim')}
+            ${statCard('fa-user-tie', 'Speakers', 'speakers')}
+            ${statCard('fa-cloud-arrow-up', 'Uploads logged', 'logs')}
+            ${statCard('fa-user-shield', 'Admins', 'admins')}
+        </div>
+
+        <div id="thumbnailRefreshStatus" class="admin-refresh-status" style="display:none;"></div>
+
+        <div class="admin-grid">
+            <section class="admin-panel">
+                <div class="admin-panel-head">
+                    <div>
+                        <h2>Library</h2>
+                        <p class="admin-panel-sub" id="adminLibrarySub">Loading library…</p>
+                    </div>
+                    <input type="search" id="adminLibrarySearch" class="admin-search" placeholder="Search title, speaker or file..." aria-label="Search shiurim">
+                </div>
+                <div id="adminLibraryList" class="admin-panel-body">${loadingRow('shiurim')}</div>
+            </section>
+
+            <section class="admin-panel">
+                <div class="admin-panel-head">
+                    <div>
+                        <h2>Admin team</h2>
+                        <p class="admin-panel-sub">Appoint an admin by their Google email.</p>
+                    </div>
+                </div>
+                <form id="adminAddForm" class="admin-inline-form">
+                    <input type="email" id="adminEmailInput" placeholder="name@example.com" aria-label="Admin email" required>
+                    <button type="submit" class="btn btn-primary"><i class="fas fa-user-plus"></i> Appoint</button>
+                </form>
+                <div id="adminTeamList" class="admin-panel-body">${loadingRow('admins')}</div>
+            </section>
+        </div>
+
+        <section class="admin-panel">
+            <div class="admin-panel-head">
+                <div>
+                    <h2>Recent uploads</h2>
+                    <p class="admin-panel-sub">The latest upload activity across the library.</p>
+                </div>
+            </div>
+            <div id="adminLogList" class="admin-panel-body">${loadingRow('uploads')}</div>
+        </section>
+    `;
+
+            const [shiurimData, logsData, adminsData] = await dashboardData;
 
             const shiurim = Array.isArray(shiurimData) ? shiurimData : [];
             const logs = Array.isArray(logsData) ? logsData : [];
@@ -1480,19 +1560,17 @@ document.addEventListener('DOMContentLoaded', () => {
             const editedCount = shiurim.filter(s => s.edited).length;
             const tagsOf = (shiur) => Array.isArray(shiur.tags) ? shiur.tags : [];
 
+            const statValues = { shiurim: shiurim.length, speakers: speakers.size, logs: logs.length, admins: admins.length };
+            contentArea.querySelectorAll('[data-stat]').forEach(el => {
+                el.textContent = statValues[el.dataset.stat] ?? 0;
+            });
+            const librarySub = document.getElementById('adminLibrarySub');
+            if (librarySub) librarySub.textContent = `${shiurim.length} shiurim${editedCount ? ` · ${editedCount} edited` : ''}`;
+
             const forgetShiurCache = () => {
                 sessionStorage.removeItem('allShiurim');
                 allShiurimCache = [];
             };
-
-            const statCard = (icon, value, label) => `
-                <div class="admin-stat">
-                    <div class="admin-stat-icon"><i class="fas ${icon}"></i></div>
-                    <div>
-                        <div class="admin-stat-value">${value}</div>
-                        <div class="admin-stat-label">${label}</div>
-                    </div>
-                </div>`;
 
             const libraryRow = (s) => {
                 const uploader = uploaderMap[s.id];
@@ -1515,65 +1593,6 @@ document.addEventListener('DOMContentLoaded', () => {
                     </div>
                 </div>`;
             };
-
-            contentArea.innerHTML = `
-        <div class="admin-hero">
-            <div>
-                <h1>Admin Dashboard</h1>
-                <p>Manage the library, your team and uploads from one place.</p>
-            </div>
-            <div class="admin-hero-actions">
-                <button class="btn btn-secondary" id="refreshThumbnailsBtn"><i class="fas fa-images"></i> Refresh Thumbnails</button>
-                <button class="btn btn-primary" onclick="loadPage('upload')"><i class="fas fa-upload"></i> Upload Shiur</button>
-            </div>
-        </div>
-
-        <div class="admin-stats">
-            ${statCard('fa-photo-film', shiurim.length, 'Shiurim')}
-            ${statCard('fa-user-tie', speakers.size, 'Speakers')}
-            ${statCard('fa-cloud-arrow-up', logs.length, 'Uploads logged')}
-            ${statCard('fa-user-shield', admins.length, 'Admins')}
-        </div>
-
-        <div id="thumbnailRefreshStatus" class="admin-refresh-status" style="display:none;"></div>
-
-        <div class="admin-grid">
-            <section class="admin-panel">
-                <div class="admin-panel-head">
-                    <div>
-                        <h2>Library</h2>
-                        <p class="admin-panel-sub">${shiurim.length} shiurim${editedCount ? ` · ${editedCount} edited` : ''}</p>
-                    </div>
-                    <input type="search" id="adminLibrarySearch" class="admin-search" placeholder="Search title, speaker or file..." aria-label="Search shiurim">
-                </div>
-                <div id="adminLibraryList" class="admin-panel-body"></div>
-            </section>
-
-            <section class="admin-panel">
-                <div class="admin-panel-head">
-                    <div>
-                        <h2>Admin team</h2>
-                        <p class="admin-panel-sub">Appoint an admin by their Google email.</p>
-                    </div>
-                </div>
-                <form id="adminAddForm" class="admin-inline-form">
-                    <input type="email" id="adminEmailInput" placeholder="name@example.com" aria-label="Admin email" required>
-                    <button type="submit" class="btn btn-primary"><i class="fas fa-user-plus"></i> Appoint</button>
-                </form>
-                <div id="adminTeamList" class="admin-panel-body"></div>
-            </section>
-        </div>
-
-        <section class="admin-panel">
-            <div class="admin-panel-head">
-                <div>
-                    <h2>Recent uploads</h2>
-                    <p class="admin-panel-sub">The latest upload activity across the library.</p>
-                </div>
-            </div>
-            <div id="adminLogList" class="admin-panel-body"></div>
-        </section>
-    `;
 
             const libraryList = document.getElementById('adminLibraryList');
             const teamList = document.getElementById('adminTeamList');
