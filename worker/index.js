@@ -37,6 +37,10 @@
  * `Authorization: Bearer <id_token>`. The token is verified here against Google's
  * JWKS (RS256, issuer, audience, expiry, verified email), so the email in it can be
  * trusted. X-User-Email is never trusted.
+ *
+ * Sessions: POST /api/session trades a verified Google token for an opaque token
+ * (30 days) because Google ID tokens cannot be renewed silently. The same
+ * Authorization header accepts either; sessions are stored as SHA-256 hashes.
  */
 
 const GOOGLE_CERTS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
@@ -211,15 +215,123 @@ const verifyGoogleIdToken = async (token, audience) => {
   }
 };
 
+// --- Worker sessions ---------------------------------------------------------
+// A Google ID token only lives for about an hour, and browsers cannot renew one
+// silently without a user gesture. After verifying a Google token the worker can
+// hand out its own opaque session token, which the site stores and sends in the
+// same Authorization header. That keeps admin access alive across the hourly token
+// expiry; only a session that has itself expired needs a fresh Google sign-in.
+
+const SESSION_PREFIX = 'sess_';
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+let sessionSchemaReady = null;
+
+const ensureSessionSchema = (env) => {
+  if (!env || !env.DB) return Promise.resolve();
+  if (!sessionSchemaReady) {
+    sessionSchemaReady = (async () => {
+      await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        name TEXT,
+        picture TEXT,
+        created_at TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      )`).run();
+    })().catch(error => {
+      sessionSchemaReady = null;
+      throw error;
+    });
+  }
+  return sessionSchemaReady;
+};
+
+const sha256Hex = async (value) => {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+};
+
+const randomSessionToken = () => {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  const encoded = btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+  return `${SESSION_PREFIX}${encoded}`;
+};
+
+// Stores only a hash of the token, so a leaked D1 row cannot be replayed.
+const createSession = async (claims, env) => {
+  if (!env || !env.DB || !claims || !claims.email) return null;
+  await ensureSessionSchema(env);
+  const token = randomSessionToken();
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  await env.DB.prepare(
+    `INSERT INTO sessions (token_hash, email, name, picture, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).bind(
+    await sha256Hex(token),
+    String(claims.email).toLowerCase(),
+    claims.name || '',
+    claims.picture || '',
+    new Date().toISOString(),
+    expiresAt
+  ).run();
+  return { token, expiresAt };
+};
+
+const resolveSession = async (token, env) => {
+  if (!env || !env.DB) return null;
+  try {
+    await ensureSessionSchema(env);
+    const tokenHash = await sha256Hex(token);
+    const row = await env.DB.prepare(
+      'SELECT email, name, picture, expires_at FROM sessions WHERE token_hash = ?'
+    ).bind(tokenHash).first();
+    if (!row) return null;
+    if (Number(row.expires_at) <= Date.now()) {
+      await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
+      return null;
+    }
+    return {
+      email: row.email,
+      name: row.name || row.email,
+      picture: row.picture || ''
+    };
+  } catch (error) {
+    console.error('Unable to resolve session:', error);
+    return null;
+  }
+};
+
+const revokeSession = async (token, env) => {
+  if (!env || !env.DB) return;
+  await ensureSessionSchema(env);
+  await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?')
+    .bind(await sha256Hex(token))
+    .run();
+};
+
+// Both credential types arrive as `Authorization: Bearer ...`; the prefix says
+// which verifier to use.
+const resolveIdentity = async (token, env) => {
+  if (!token) return null;
+  if (token.startsWith(SESSION_PREFIX)) return await resolveSession(token, env);
+  return await verifyGoogleIdToken(
+    token,
+    (env && env.GOOGLE_CLIENT_ID) || DEFAULT_GOOGLE_CLIENT_ID
+  );
+};
+
 /**
  * Admin access for the library/upload routes: a verified admin Google identity.
  * Returns { ok: true, email, name } or { ok: false, status, error }.
  */
 const authenticateAdmin = async (request, env) => {
   const token = bearerToken(request);
-  const payload = token
-    ? await verifyGoogleIdToken(token, (env && env.GOOGLE_CLIENT_ID) || DEFAULT_GOOGLE_CLIENT_ID)
-    : null;
+  const payload = token ? await resolveIdentity(token, env) : null;
   if (!payload) {
     return { ok: false, status: 401, error: 'Google sign-in required' };
   }
@@ -358,11 +470,7 @@ export default {
       if (!identityPromise) {
         identityPromise = (async () => {
           const token = bearerToken(request);
-          if (!token) return null;
-          return await verifyGoogleIdToken(
-            token,
-            env.GOOGLE_CLIENT_ID || DEFAULT_GOOGLE_CLIENT_ID
-          );
+          return await resolveIdentity(token, env);
         })();
       }
       return identityPromise;
@@ -795,6 +903,48 @@ export default {
       const malformed = objects.filter(object => /\.(mp4|mov|m4v)$/i.test(object.key));
       await Promise.all(malformed.map(object => env.NEW_VIDEO_BUCKET.delete(object.key)));
       return jsonResponse({ deleted: malformed.length });
+    }
+
+    // --- Route: POST|DELETE /api/session ---
+    // POST trades a verified Google ID token for a longer-lived worker session; the
+    // site uses that session so admin access does not lapse with the hourly Google token.
+    if (path === "/api/session" && method === "POST") {
+      const token = bearerToken(request);
+      if (!token || token.startsWith(SESSION_PREFIX)) {
+        return jsonResponse({ error: 'Google sign-in required' }, 401);
+      }
+      const claims = await verifyGoogleIdToken(
+        token,
+        env.GOOGLE_CLIENT_ID || DEFAULT_GOOGLE_CLIENT_ID
+      );
+      if (!claims || !claims.email) {
+        return jsonResponse({ error: 'Google sign-in required' }, 401);
+      }
+      try {
+        const session = await createSession(claims, env);
+        if (!session) return jsonResponse({ error: 'Session storage unavailable' }, 500);
+        return jsonResponse({
+          token: session.token,
+          expiresAt: session.expiresAt,
+          email: String(claims.email).toLowerCase()
+        });
+      } catch (error) {
+        console.error('Unable to create session:', error);
+        return jsonResponse({ error: 'Unable to create session' }, 500);
+      }
+    }
+
+    // DELETE revokes the session that signed out, so the token cannot be replayed.
+    if (path === "/api/session" && method === "DELETE") {
+      const token = bearerToken(request);
+      if (token && token.startsWith(SESSION_PREFIX)) {
+        try {
+          await revokeSession(token, env);
+        } catch (error) {
+          console.error('Unable to revoke session:', error);
+        }
+      }
+      return jsonResponse({ success: true });
     }
 
     // --- Route: GET /api/admin/me ---

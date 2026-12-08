@@ -179,6 +179,19 @@ const whenGoogleReady = () => {
     return googleReadyPromise;
 };
 
+// The worker also trades a verified Google token for a session token that lasts weeks.
+// Admin access is checked against that session, so it survives the hourly Google
+// token expiring without another sign-in.
+const SESSION_KEY = 'googleSession';
+const SESSION_EXP_KEY = 'googleSessionExp';
+
+const hasFreshSession = () => {
+    const token = localStorage.getItem(SESSION_KEY);
+    if (!token) return false;
+    const exp = Number(localStorage.getItem(SESSION_EXP_KEY)) || 0;
+    return !exp || exp - Date.now() > 60 * 1000;
+};
+
 let silentCredentialPromise = null;
 // Resolves true once a fresh token is stored. False means Google has no session to renew
 // from, so the user has to sign in explicitly.
@@ -313,17 +326,53 @@ document.addEventListener('DOMContentLoaded', () => {
     // Sent to the workers, which verify the signature before trusting the email.
     // A forged localStorage value gets a 401/403 rather than access.
     const getAuthHeaders = () => {
+        if (hasFreshSession()) {
+            return { Authorization: `Bearer ${localStorage.getItem(SESSION_KEY)}` };
+        }
         const credential = localStorage.getItem('googleCredential');
         return credential ? { Authorization: `Bearer ${credential}` } : {};
     };
 
     const isAdminUser = () => isAdmin;
 
+    // Exchanges the stored Google token for a worker session. Returns false when the
+    // Google token is missing or lapsed, in which case a sign-in has to happen.
+    const establishSession = async () => {
+        if (hasFreshSession()) return true;
+        const credential = localStorage.getItem('googleCredential');
+        if (!credential) return false;
+        try {
+            const res = await fetch(`${MAIN_API_URL}/api/session`, {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${credential}` },
+                cache: 'no-store'
+            });
+            if (!res.ok) return false;
+            const data = await res.json().catch(() => null);
+            if (!data || typeof data.token !== 'string' || !data.token) return false;
+            localStorage.setItem(SESSION_KEY, data.token);
+            localStorage.setItem(SESSION_EXP_KEY, String(Number(data.expiresAt) || 0));
+            return true;
+        } catch (error) {
+            console.error('Unable to start a worker session:', error);
+            return false;
+        }
+    };
+
+    const clearSession = () => {
+        localStorage.removeItem(SESSION_KEY);
+        localStorage.removeItem(SESSION_EXP_KEY);
+    };
+
     // The stored profile outlives its Google ID token; renew before admin calls that need it.
-    const ensureAdminCredential = async () => {
+    // `force` is for when the worker has just rejected the current session.
+    const ensureAdminCredential = async (force = false) => {
         if (!currentUser) return false;
-        if (hasFreshCredential()) return true;
-        return await refreshGoogleCredential();
+        if (force) clearSession();
+        else if (hasFreshSession()) return true;
+        if (hasFreshCredential() && await establishSession()) return true;
+        if (!(await refreshGoogleCredential())) return false;
+        return await establishSession();
     };
 
     const applyAdminNav = () => {
@@ -350,8 +399,8 @@ document.addEventListener('DOMContentLoaded', () => {
         };
         try {
             let result = await check();
-            // A lapsed ID token must not hide the admin UI: renew once, then retry.
-            if (result.status === 401 && await refreshGoogleCredential()) {
+            // A lapsed token must not hide the admin UI: renew once, then retry.
+            if (result.status === 401 && await ensureAdminCredential(true)) {
                 result = await check();
             }
             isAdmin = !!(result.data && result.data.admin);
@@ -386,8 +435,8 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const res = await fetch(`${MAIN_API_URL}${endpoint}`, { ...fetchOptions, headers });
             if (res.status === 401) {
-                // The token lapsed: renew it silently and retry instead of demanding a sign-in.
-                if (!retried && await refreshGoogleCredential()) {
+                // The credential lapsed: renew it and retry instead of demanding a sign-in.
+                if (!retried && await ensureAdminCredential(true)) {
                     return fetchAdmin(endpoint, options, true);
                 }
                 if (!silent) renderGoogleSignInPrompt('admin');
@@ -442,8 +491,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         : `Failed to upload part ${partNumber} (HTTP ${partResponse.status})`);
 
                     if (partResponse.status === 401) {
-                        // The session lapsed during a long upload: renew, then retry this part.
-                        if (await refreshGoogleCredential()) continue;
+                        // The credential lapsed during a long upload: renew, then retry this part.
+                        if (await ensureAdminCredential(true)) continue;
                         throw error;
                     }
 
@@ -2229,9 +2278,19 @@ document.addEventListener('DOMContentLoaded', () => {
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenu(); });
 
     document.getElementById('signOutBtn').onclick = () => {
+        const sessionToken = localStorage.getItem(SESSION_KEY);
+        if (sessionToken) {
+            // Revoke server-side too; keepalive lets this finish during the reload.
+            fetch(`${MAIN_API_URL}/api/session`, {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${sessionToken}` },
+                keepalive: true
+            }).catch(() => { });
+        }
         localStorage.removeItem('googleUser');
         localStorage.removeItem('googleCredential');
         localStorage.removeItem('googleCredentialExp');
+        clearSession();
         currentUser = null;
         if (window.google?.accounts?.id) window.google.accounts.id.disableAutoSelect();
         window.location.reload();
@@ -2260,7 +2319,8 @@ document.addEventListener('DOMContentLoaded', () => {
         // The worker decides admin access; refresh the cached flag and the menu links.
         isAdmin = false;
         applyAdminNav();
-        refreshAdminStatus();
+        // Trade the fresh Google token for a worker session before the hourly token lapses.
+        establishSession().then(refreshAdminStatus);
     });
 
     // Boot
@@ -2271,9 +2331,9 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch {
             localStorage.removeItem('googleUser');
         }
-        // The profile outlives its one-hour token, so renew it in the background now
-        // rather than making the user sign in again on the next upload.
-        if (!hasFreshCredential()) refreshGoogleCredential();
+        // A worker session outlives the one-hour Google token; only renew the Google
+        // token when there is no session to fall back on.
+        if (!hasFreshSession() && !hasFreshCredential()) refreshGoogleCredential();
     }
 
     applyTheme(localStorage.getItem('theme') || 'light');

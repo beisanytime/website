@@ -9,6 +9,10 @@ file — so it can be deployed with `wrangler` or pasted into the dashboard.
 
 ## Routes
 
+Sessions
+- `POST /api/session` — exchange a verified Google ID token for a worker session token
+- `DELETE /api/session` — revoke the session token (sign out)
+
 Library and media
 - `GET /api/all-shiurim` — R2 library merged with the legacy KV library
 - `GET /api/shiurim/id/:id` — one shiur
@@ -40,10 +44,17 @@ and identity headers stripped).
 
 ## Identity
 
-Callers send their Google ID token as `Authorization: Bearer <id_token>`. The worker
-verifies the RS256 signature against Google's JWKS and checks issuer, audience,
-expiry and the verified-email claim before trusting the email. `X-User-Email` is
-ignored everywhere — it used to be spoofable.
+Callers send a credential as `Authorization: Bearer <token>`. The worker verifies the
+RS256 signature of a Google ID token against Google's JWKS and checks issuer,
+audience, expiry and the verified-email claim before trusting the email. `X-User-Email`
+is ignored everywhere — it used to be spoofable.
+
+Google ID tokens expire after about an hour and browsers cannot reissue one without a
+user gesture, so `POST /api/session` trades a verified Google token for an opaque
+session token (`sess_…`) that lasts 30 days. The site stores that token and sends it
+in the same header on later requests, so admin access does not lapse hourly; only the
+session's own expiry needs another Google sign-in. Only a SHA-256 hash of the session
+token is stored, and `DELETE /api/session` (sign out) revokes it.
 
 Admin access on the library/upload routes needs a verified admin Google identity:
 either an address in `ADMIN_EMAILS` or an address appointed from the dashboard
@@ -58,7 +69,7 @@ Shiur edits are overrides stored in the D1 `shiur_metadata` table and merged int
 | Binding | Type | Used for |
 | --- | --- | --- |
 | `NEW_VIDEO_BUCKET` | R2 | library videos and thumbnails |
-| `DB` | D1 | community posts, admin team and shiur metadata |
+| `DB` | D1 | community posts, admin team, sessions and shiur metadata |
 | `VIEWS_KV` | KV | view counts |
 | `LIKES_KV` | KV | likes per shiur |
 | `COMMENTS_KV` | KV | comments per shiur |
@@ -94,10 +105,19 @@ CREATE TABLE IF NOT EXISTS shiur_metadata (
   updated_by TEXT,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  name TEXT,
+  picture TEXT,
+  created_at TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
 ```
 
-The worker also creates the `admins` and `shiur_metadata` tables on first use, so an
-existing deployment does not need a migration step.
+The worker also creates the `admins`, `sessions` and `shiur_metadata` tables on first
+use, so an existing deployment does not need a migration step.
 
 ## Variables and secrets
 
