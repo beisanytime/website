@@ -400,6 +400,7 @@ const ensureAlbumSchema = (env) => {
           title TEXT NOT NULL,
           description TEXT,
           cover_photo_id TEXT,
+          banner_photo_id TEXT,
           password_hash TEXT,
           password_version INTEGER NOT NULL DEFAULT 1,
           created_by TEXT,
@@ -436,6 +437,17 @@ const ensureAlbumSchema = (env) => {
           PRIMARY KEY (album_id, email)
         )`)
       ]);
+
+      // Databases created before banners existed need the column added in place.
+      try {
+        const columns = await env.DB.prepare('PRAGMA table_info(albums)').all();
+        const hasBanner = (columns.results || []).some(column => column.name === 'banner_photo_id');
+        if (!hasBanner) {
+          await env.DB.prepare('ALTER TABLE albums ADD COLUMN banner_photo_id TEXT').run();
+        }
+      } catch (error) {
+        console.error('Unable to add albums.banner_photo_id:', error);
+      }
     })().catch(error => {
       albumSchemaReady = null;
       throw error;
@@ -1269,16 +1281,39 @@ export default {
         const albums = [];
         for (const row of results || []) {
           const locked = !!row.password_hash;
-          // A locked album does not reveal its cover until the password is entered.
-          const coverUrl = (!locked || viewerIsAdmin) && row.cover_photo_id
+          // A locked album does not reveal its cover or banner until the password is entered.
+          const canPreview = !locked || viewerIsAdmin;
+          const coverUrl = canPreview && row.cover_photo_id
             ? await signPhoto(row.id, row.cover_photo_id)
             : null;
+          // The card shows the album banner: the chosen banner, else the cover,
+          // else the first item (so video-only albums still get a frame).
+          let bannerPhotoId = null;
+          let bannerContentType = '';
+          if (canPreview) {
+            for (const candidate of [row.banner_photo_id, row.cover_photo_id]) {
+              if (!candidate) continue;
+              const photo = await env.DB.prepare(
+                'SELECT id, content_type FROM album_photos WHERE id = ? AND album_id = ?'
+              ).bind(candidate, row.id).first();
+              if (photo) { bannerPhotoId = photo.id; bannerContentType = photo.content_type || ''; break; }
+            }
+            if (!bannerPhotoId) {
+              const first = await env.DB.prepare(
+                'SELECT id, content_type FROM album_photos WHERE album_id = ? ORDER BY sort_order ASC, created_at ASC LIMIT 1'
+              ).bind(row.id).first();
+              if (first) { bannerPhotoId = first.id; bannerContentType = first.content_type || ''; }
+            }
+          }
           albums.push({
             id: row.id,
             title: row.title,
             description: row.description || '',
             locked,
             coverUrl,
+            bannerPhotoId,
+            bannerContentType,
+            bannerUrl: bannerPhotoId ? await signPhoto(row.id, bannerPhotoId) : null,
             photoCount: Number(row.photo_count || 0),
             createdAt: row.created_at,
             updatedAt: row.updated_at
@@ -1324,9 +1359,18 @@ export default {
             createdAt: photo.created_at
           });
         }
-        const coverPhotoId = album.cover_photo_id || (photos[0] && photos[0].id) || null;
+        const isVideoItem = (photo) => String(photo.contentType || '').startsWith('video/');
+        // Video items cannot be the cover, so it falls back to the first photo.
+        const defaultCover = photos.find(photo => !isVideoItem(photo));
+        const coverPhotoId = album.cover_photo_id || (defaultCover && defaultCover.id) || null;
         const coverMatch = coverPhotoId ? photos.find(photo => photo.id === coverPhotoId) : null;
         const coverUrl = coverMatch ? coverMatch.url : (coverPhotoId ? await signPhoto(albumId, coverPhotoId) : null);
+
+        // The banner is the album hero: the chosen item, else the cover, else the
+        // first item in the album. Photos and videos both work as banners.
+        const bannerPhotoId = [album.banner_photo_id, coverPhotoId, photos[0] && photos[0].id]
+          .find(candidate => candidate && photos.some(photo => photo.id === candidate)) || null;
+        const bannerMatch = bannerPhotoId ? photos.find(photo => photo.id === bannerPhotoId) : null;
 
         // Admin previews would otherwise pad the viewer report they read.
         if (!viewerIsAdmin) {
@@ -1345,6 +1389,10 @@ export default {
             locked,
             coverPhotoId,
             coverUrl,
+            bannerPhotoId,
+            bannerSet: !!album.banner_photo_id,
+            bannerUrl: bannerMatch ? bannerMatch.url : null,
+            bannerContentType: bannerMatch ? bannerMatch.contentType : '',
             photos
           }
         });
@@ -1547,6 +1595,25 @@ export default {
         return json({ success: true });
       }
 
+      // POST /api/admin/albums/:id/banner { photoId } — hero image; photos and videos both fit.
+      if (parts.length === 5 && parts[4] === 'banner' && method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch (error) { return json({ error: 'Invalid JSON' }, 400); }
+        const photoId = body && body.photoId ? String(body.photoId) : '';
+        if (!photoId) {
+          await env.DB.prepare('UPDATE albums SET banner_photo_id = NULL, updated_at = ? WHERE id = ?')
+            .bind(new Date().toISOString(), albumId).run();
+          return json({ success: true, bannerPhotoId: null });
+        }
+        const photo = await env.DB.prepare(
+          'SELECT id FROM album_photos WHERE id = ? AND album_id = ?'
+        ).bind(photoId, albumId).first();
+        if (!photo) return json({ error: 'Item not found in this album' }, 404);
+        await env.DB.prepare('UPDATE albums SET banner_photo_id = ?, updated_at = ? WHERE id = ?')
+          .bind(photoId, new Date().toISOString(), albumId).run();
+        return json({ success: true, bannerPhotoId: photoId });
+      }
+
       // PUT /api/admin/albums/:id/photos?name=<file name> — raw image or video body.
       if (parts.length === 5 && parts[4] === 'photos' && method === 'PUT') {
         const album = await getAlbumRow(env, albumId);
@@ -1728,10 +1795,12 @@ export default {
         if (!photo) return json({ error: 'Photo not found' }, 404);
 
         await env.ALBUM_BUCKET.delete(photo.r2_key);
-        await env.DB.prepare('DELETE FROM album_photos WHERE id = ?').bind(photoId).run();
-        await env.DB.prepare(
-          'UPDATE albums SET cover_photo_id = NULL, updated_at = ? WHERE id = ? AND cover_photo_id = ?'
-        ).bind(new Date().toISOString(), albumId, photoId).run();
+        const now = new Date().toISOString();
+        await env.DB.batch([
+          env.DB.prepare('DELETE FROM album_photos WHERE id = ?').bind(photoId),
+          env.DB.prepare('UPDATE albums SET cover_photo_id = NULL, updated_at = ? WHERE id = ? AND cover_photo_id = ?').bind(now, albumId, photoId),
+          env.DB.prepare('UPDATE albums SET banner_photo_id = NULL, updated_at = ? WHERE id = ? AND banner_photo_id = ?').bind(now, albumId, photoId)
+        ]);
         return json({ success: true });
       }
 

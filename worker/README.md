@@ -40,17 +40,17 @@ Community feed (D1)
 - `GET /api/posts`, `POST /api/posts` `{ content }` (admin), `DELETE /api/posts/:id` (admin)
 
 Albums (photos and videos in `ALBUM_BUCKET`, metadata in D1; signed in)
-- `GET /api/albums` — album shelf (locked albums hide their cover)
+- `GET /api/albums` — album shelf (locked albums hide their cover and banner)
 - `GET /api/albums/:id` — photos and videos with short-lived signed URLs; records the viewer
 - `POST /api/albums/:id/unlock` `{ password }` — returns an `albumToken` for locked albums
 - `GET|HEAD /api/album-media?a=…&k=…&e=…&s=…` — signed media stream (`private, no-store`); supports byte ranges for video seeking
 - Admin: `GET|POST /api/admin/albums`, `PUT|DELETE /api/admin/albums/:id`
 - Admin: `PUT /api/admin/albums/:id/photos?name=…` (raw image or video body), `DELETE /api/admin/albums/:id/photos/:photoId`
 - Admin: `POST /api/admin/albums/:id/uploads` `{ name }`, `PUT /api/admin/albums/:id/uploads/part?key=…&uploadId=…&partNumber=…`, `POST /api/admin/albums/:id/uploads/complete` `{ key, uploadId, parts }`, `POST /api/admin/albums/:id/uploads/abort` `{ key, uploadId }` — chunked video upload
-- Admin: `POST /api/admin/albums/:id/cover` `{ photoId }`, `GET /api/admin/albums/:id/views`
+- Admin: `POST /api/admin/albums/:id/cover` `{ photoId }`, `POST /api/admin/albums/:id/banner` `{ photoId }` (empty clears it), `GET /api/admin/albums/:id/views`
 
-Album access is layered: the caller must be signed in, then a locked album needs its
-password. Admins skip the password. Unlock tokens are HMAC-signed, bound to the album,
+Album access is layered: the caller must be signed in (any member, not just admins),
+then a locked album needs its password. Admins skip the password. Unlock tokens are HMAC-signed, bound to the album,
 the caller's email and the album's `password_version` (bumped whenever the password
 changes, which invalidates outstanding unlocks), and last 12 hours. Ten wrong
 passwords per album/account in 15 minutes returns HTTP 429. Media URLs are signed for
@@ -65,6 +65,12 @@ routes (`uploads` → `uploads/part` × N → `uploads/complete`), which stream 
 past the Workers 100 MB request-body limit; small files use the single `photos` PUT.
 Only photos can be the album cover; videos are shown in the grid and played in the
 lightbox using `<video>` with range requests.
+
+Every album also has a banner: the item chosen with `.../banner`, otherwise the cover,
+otherwise the first item in the album. Photos and videos both work as banners, so a
+video-only album still has a hero image and a card thumbnail (browsers paint a frame)
+without any server-side thumbnail generation. The album list returns `bannerUrl` and
+`bannerContentType`; the detail response adds `bannerPhotoId` and `bannerSet`.
 
 Everything else is proxied to the legacy worker at `beis-anytime-api` (with credentials
 and identity headers stripped).
@@ -148,6 +154,7 @@ CREATE TABLE IF NOT EXISTS albums (
   title TEXT NOT NULL,
   description TEXT,
   cover_photo_id TEXT,
+  banner_photo_id TEXT,
   password_hash TEXT,
   password_version INTEGER NOT NULL DEFAULT 1,
   created_by TEXT,

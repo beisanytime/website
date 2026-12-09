@@ -462,11 +462,43 @@ document.addEventListener('DOMContentLoaded', () => {
     const UPLOAD_CONCURRENCY = 6;
     const UPLOAD_PART_RETRIES = 3;
 
-    const uploadMultipartParts = async ({ file, r2Key, uploadId, headers, partUrlFor, concurrency = UPLOAD_CONCURRENCY, onProgress }) => {
+    // XMLHttpRequest is the only browser API that reports upload progress; fetch cannot.
+    const xhrSend = ({ url, method = 'PUT', body, headers = {}, onUploadProgress }) => new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open(method, url);
+        Object.entries(headers || {}).forEach(([name, value]) => {
+            if (value == null || value === '') return;
+            try { xhr.setRequestHeader(name, value); } catch { /* header values must be Latin-1 */ }
+        });
+        if (onUploadProgress) {
+            xhr.upload.onprogress = (event) => {
+                if (event.lengthComputable) onUploadProgress(event.loaded, event.total);
+            };
+        }
+        xhr.onload = () => {
+            let data = null;
+            try { data = JSON.parse(xhr.responseText); } catch { /* empty or non-JSON body */ }
+            resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data });
+        };
+        xhr.onerror = () => reject(new Error('Network error while uploading'));
+        xhr.ontimeout = () => reject(new Error('Upload timed out'));
+        xhr.onabort = () => reject(new Error('Upload cancelled'));
+        xhr.send(body);
+    });
+
+    const uploadMultipartParts = async ({ file, r2Key, uploadId, headers, partUrlFor, concurrency = UPLOAD_CONCURRENCY, onProgress, onPartProgress }) => {
         const totalParts = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_SIZE));
         const uploadedParts = new Array(totalParts);
+        const partBytes = new Array(totalParts).fill(0);
         let nextPartIndex = 0;
         let completedParts = 0;
+
+        // Parts upload concurrently, so progress is counted in bytes rather than parts.
+        const reportProgress = () => {
+            if (!onProgress) return;
+            const uploadedBytes = partBytes.reduce((total, bytes) => total + bytes, 0);
+            onProgress(completedParts, totalParts, { uploadedBytes, totalBytes: file.size });
+        };
 
         const uploadPart = async (partNumber, chunk) => {
             const partURL = partUrlFor
@@ -480,25 +512,32 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 // Rebuild auth each attempt so a token renewed mid-upload is picked up.
                 try {
-                    const partResponse = await fetch(partURL, {
+                    const partResponse = await xhrSend({
+                        url: partURL,
                         method: 'PUT',
                         body: chunk,
-                        headers: { ...headers, ...getAuthHeaders() }
+                        headers: { ...headers, ...getAuthHeaders() },
+                        onUploadProgress: (loaded, total) => {
+                            partBytes[partNumber - 1] = Math.min(loaded, chunk.size);
+                            if (onPartProgress) onPartProgress(partNumber, loaded, total);
+                            reportProgress();
+                        }
                     });
-                    let partData = null;
-                    try { partData = await partResponse.json(); } catch { /* non-JSON error body */ }
-
+                    const partData = partResponse.data;
                     const error = new Error(partData && partData.error
                         ? partData.error
                         : `Failed to upload part ${partNumber} (HTTP ${partResponse.status})`);
 
                     if (partResponse.status === 401) {
                         // The credential lapsed during a long upload: renew, then retry this part.
+                        partBytes[partNumber - 1] = 0;
                         if (await ensureAdminCredential(true)) continue;
                         throw error;
                     }
 
                     if (partResponse.ok && partData && !partData.error && partData.etag) {
+                        partBytes[partNumber - 1] = chunk.size;
+                        reportProgress();
                         return { partNumber: partData.partNumber, etag: partData.etag };
                     }
 
@@ -509,6 +548,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (!retryable) throw error;
                     lastError = error;
                 } catch (error) {
+                    partBytes[partNumber - 1] = 0;
                     lastError = error;
                 }
             }
@@ -529,7 +569,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 uploadedParts[partIndex] = await uploadPart(partNumber, chunk);
                 completedParts += 1;
-                if (onProgress) onProgress(completedParts, totalParts);
+                reportProgress();
             }
         };
 
@@ -866,6 +906,80 @@ document.addEventListener('DOMContentLoaded', () => {
         };
     };
 
+    const formatFileSize = (bytes) => {
+        const size = Number(bytes) || 0;
+        if (size < 1024) return `${size} B`;
+        if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+        if (size < 1024 * 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+        return `${(size / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    };
+
+    const albumIsVideoFile = (file) => String(file.type || '').startsWith('video/')
+        || /\.(mp4|m4v|mov|webm|ogv)$/i.test(file.name || '');
+
+    const albumFileLimit = (file) => (albumIsVideoFile(file) ? 2 * 1024 * 1024 * 1024 : 20 * 1024 * 1024);
+
+    // Albums can hold dozens of large photos and videos. Loading each signed URL up
+    // front pegs the network and the decoder, so media is attached only as it is about
+    // to scroll into view; a shimmer covers the gap and the item fades in when ready.
+    const setupAlbumMediaLoading = (root) => {
+        if (!root) return;
+        const pending = root.querySelectorAll('[data-album-src]');
+        if (!pending.length) return;
+
+        const load = (media) => {
+            const src = media.getAttribute('data-album-src');
+            if (!src) return;
+            media.removeAttribute('data-album-src');
+
+            const shell = media.closest('.album-photo, .album-manage-item');
+            if (shell) shell.classList.add('is-loading');
+            const settle = (className) => {
+                if (!shell) return;
+                shell.classList.remove('is-loading');
+                shell.classList.add(className);
+            };
+            media.addEventListener('load', () => settle('is-loaded'), { once: true });
+            media.addEventListener('loadeddata', () => settle('is-loaded'), { once: true });
+            media.addEventListener('error', () => settle('is-error'), { once: true });
+
+            if (media.tagName === 'VIDEO') {
+                // Metadata alone paints a black square, so ask for a frame near the
+                // start instead of downloading the whole video for a thumbnail.
+                media.src = `${src}#t=0.1`;
+                media.preload = 'metadata';
+                media.load();
+            } else {
+                media.src = src;
+                if (media.decode) media.decode().catch(() => {});
+            }
+        };
+
+        if (!('IntersectionObserver' in window)) {
+            pending.forEach(load);
+            return;
+        }
+
+        const observer = new IntersectionObserver((entries) => {
+            entries.forEach((entry) => {
+                if (!entry.isIntersecting) return;
+                observer.unobserve(entry.target);
+                load(entry.target);
+            });
+        }, { rootMargin: '400px 0px' });
+        pending.forEach(media => observer.observe(media));
+    };
+
+    // Warm the neighbouring slides so stepping through the lightbox feels instant.
+    const preloadAlbumNeighbours = (photos, index) => {
+        [index - 1, index + 1].forEach((neighbour) => {
+            const photo = photos[(neighbour + photos.length) % photos.length];
+            if (!photo || String(photo.contentType || '').startsWith('video/')) return;
+            const image = new Image();
+            image.src = photo.url;
+        });
+    };
+
     const openAlbumLightbox = (photos, startIndex = 0) => {
         if (!Array.isArray(photos) || !photos.length) return;
         let index = Math.max(0, Math.min(startIndex, photos.length - 1));
@@ -902,6 +1016,7 @@ document.addEventListener('DOMContentLoaded', () => {
             caption.textContent = photos.length > 1
                 ? `${index + 1} / ${photos.length}${isVideo ? ' · video' : ''}`
                 : (isVideo ? 'Video' : '');
+            if (photos.length > 1) preloadAlbumNeighbours(photos, index);
         };
         const close = () => {
             video.pause();
@@ -1039,11 +1154,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 return;
             }
 
-            grid.innerHTML = albums.map(album => `
+            grid.innerHTML = albums.map(album => {
+                const bannerUrl = album.bannerUrl || album.coverUrl;
+                const bannerIsVideo = String(album.bannerContentType || '').startsWith('video/');
+                return `
                 <a href="#" class="album-card" data-album-id="${escapeAttr(album.id)}">
                     <div class="album-cover">
-                        ${album.coverUrl
-                            ? `<img src="${escapeAttr(album.coverUrl)}" alt="" loading="lazy">`
+                        ${bannerUrl
+                            ? (bannerIsVideo
+                                ? `<video data-album-src="${escapeAttr(bannerUrl)}" muted playsinline preload="none"></video><span class="album-play-badge"><i class="fas fa-play"></i></span>`
+                                : `<img data-album-src="${escapeAttr(bannerUrl)}" alt="" loading="lazy" decoding="async">`)
                             : `<div class="album-cover-empty"><i class="fas fa-images"></i></div>`}
                         ${album.locked ? `<span class="album-lock-badge"><i class="fas fa-lock"></i> Locked</span>` : ''}
                     </div>
@@ -1051,7 +1171,9 @@ document.addEventListener('DOMContentLoaded', () => {
                         <h3>${escapeHtml(album.title)}</h3>
                         <span>${album.photoCount} item${album.photoCount === 1 ? '' : 's'}</span>
                     </div>
-                </a>`).join('');
+                </a>`;
+            }).join('');
+            setupAlbumMediaLoading(grid);
         },
 
         view_album: async ({ id }) => {
@@ -1080,7 +1202,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const album = result.data.album;
             const photos = Array.isArray(album.photos) ? album.photos : [];
+            const bannerIsVideo = String(album.bannerContentType || '').startsWith('video/');
             contentArea.innerHTML = `
+                ${album.bannerUrl ? `
+                <div class="album-banner${bannerIsVideo ? ' is-video' : ''}">
+                    ${bannerIsVideo
+                        ? `<video src="${escapeAttr(album.bannerUrl)}#t=0.1" muted playsinline preload="metadata"></video>`
+                        : `<img src="${escapeAttr(album.bannerUrl)}" alt="" decoding="async">`}
+                    <div class="album-banner-shade"></div>
+                    <div class="album-banner-body">
+                        <button class="btn btn-secondary btn-sm" onclick="loadPage('albums')"><i class="fas fa-arrow-left"></i> Albums</button>
+                        <h1>${escapeHtml(album.title)}</h1>
+                        ${album.description ? `<p>${escapeHtml(album.description)}</p>` : ''}
+                        <span class="album-count">${photos.length} item${photos.length === 1 ? '' : 's'}</span>
+                    </div>
+                </div>` : `
                 <div class="album-detail-head">
                     <div>
                         <button class="btn btn-secondary btn-sm" onclick="loadPage('albums')"><i class="fas fa-arrow-left"></i> Albums</button>
@@ -1088,15 +1224,15 @@ document.addEventListener('DOMContentLoaded', () => {
                         ${album.description ? `<p>${escapeHtml(album.description)}</p>` : ''}
                         <span class="album-count">${photos.length} item${photos.length === 1 ? '' : 's'}</span>
                     </div>
-                </div>
+                </div>`}
                 ${photos.length
                     ? `<div class="album-photo-grid" id="albumPhotoGrid">${photos.map((photo, index) => {
                         const isVideo = String(photo.contentType || '').startsWith('video/');
                         return `
                         <button class="album-photo${isVideo ? ' is-video' : ''}" data-photo-index="${index}" aria-label="Open ${isVideo ? 'video' : 'photo'} ${index + 1}">
                             ${isVideo
-                                ? `<video src="${escapeAttr(photo.url)}" muted playsinline preload="metadata"></video><span class="album-play-badge"><i class="fas fa-play"></i></span>`
-                                : `<img src="${escapeAttr(photo.url)}" alt="${escapeAttr(photo.name || '')}" loading="lazy">`}
+                                ? `<video data-album-src="${escapeAttr(photo.url)}" muted playsinline preload="none"></video><span class="album-play-badge"><i class="fas fa-play"></i></span>`
+                                : `<img data-album-src="${escapeAttr(photo.url)}" alt="${escapeAttr(photo.name || '')}" loading="lazy" decoding="async">`}
                         </button>`;
                     }).join('')}</div>`
                     : `<div class="empty-state"><div class="empty-icon"><i class="fas fa-images"></i></div><h3>No photos or videos yet</h3><p style="color:var(--text-muted);">This album is still empty.</p></div>`}`;
@@ -1107,6 +1243,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     const button = event.target.closest('.album-photo');
                     if (button) openAlbumLightbox(photos, Number(button.dataset.photoIndex) || 0);
                 });
+                setupAlbumMediaLoading(grid);
             }
         },
 
@@ -1249,7 +1386,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const viewers = viewsResult.ok && viewsResult.data && Array.isArray(viewsResult.data.viewers)
                 ? viewsResult.data.viewers
                 : [];
-            const coverPhotoId = album.coverPhotoId || (photos[0] && photos[0].id) || null;
+            const coverPhotoId = album.coverPhotoId
+                || ((photos.find(photo => !String(photo.contentType || '').startsWith('video/'))) || {}).id
+                || null;
+            const bannerPhotoId = album.bannerPhotoId || null;
+            const bannerIsVideo = String(album.bannerContentType || '').startsWith('video/');
 
             contentArea.innerHTML = `
                 <div class="admin-hero">
@@ -1262,6 +1403,18 @@ document.addEventListener('DOMContentLoaded', () => {
                         <button class="btn btn-secondary" id="manageView"><i class="fas fa-eye"></i> View album</button>
                     </div>
                 </div>
+
+                ${album.bannerUrl ? `
+                <div class="album-manage-banner">
+                    ${bannerIsVideo
+                        ? `<video src="${escapeAttr(album.bannerUrl)}#t=0.1" muted playsinline preload="metadata"></video>`
+                        : `<img src="${escapeAttr(album.bannerUrl)}" alt="">`}
+                    <div class="album-manage-banner-info">
+                        <span class="album-banner-label"><i class="fas fa-panorama"></i> Album banner</span>
+                        <span class="admin-panel-sub">${album.bannerSet ? 'Custom banner' : 'Using the album thumbnail'}</span>
+                    </div>
+                    ${album.bannerSet ? `<button class="btn btn-secondary btn-sm" id="albumClearBanner"><i class="fas fa-rotate-left"></i> Use default</button>` : ''}
+                </div>` : ''}
 
                 <div class="admin-grid">
                     <section class="admin-panel">
@@ -1296,9 +1449,29 @@ document.addEventListener('DOMContentLoaded', () => {
                             </div>
                         </div>
                         <div class="album-upload-form">
-                            <input type="file" id="albumPhotoInput" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/quicktime,video/webm,video/x-m4v,video/ogg" multiple>
-                            <button class="btn btn-primary" id="albumUploadBtn"><i class="fas fa-cloud-arrow-up"></i> Upload</button>
-                            <p id="albumUploadStatus" class="admin-panel-sub" role="status"></p>
+                            <label class="album-dropzone" id="albumDropzone" for="albumPhotoInput">
+                                <i class="fas fa-cloud-arrow-up"></i>
+                                <span class="album-dropzone-title">Choose photos or videos</span>
+                                <span class="album-dropzone-hint">or drop them here · JPG, PNG, WebP, GIF up to 20 MB · MP4, M4V, MOV, WebM, OGV up to 2 GB</span>
+                                <input type="file" id="albumPhotoInput" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/quicktime,video/webm,video/x-m4v,video/ogg" multiple>
+                            </label>
+                            <div class="album-upload-actions">
+                                <button class="btn btn-primary" id="albumUploadBtn" disabled><i class="fas fa-cloud-arrow-up"></i> Upload</button>
+                                <button class="btn btn-secondary btn-sm" id="albumUploadClear" hidden>Clear</button>
+                            </div>
+                        </div>
+                        <div class="album-upload-progress" id="albumUploadPanel" role="status" hidden>
+                            <div class="album-upload-summary">
+                                <div class="album-upload-label-row">
+                                    <span id="albumUploadLabel">Ready to upload</span>
+                                    <span class="album-upload-percent" id="albumUploadPercent">0%</span>
+                                </div>
+                                <div class="album-upload-bar" id="albumUploadBarWrap" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Upload progress">
+                                    <span class="album-upload-bar-fill" id="albumUploadBar"></span>
+                                </div>
+                                <span class="album-upload-bytes" id="albumUploadBytes"></span>
+                            </div>
+                            <ul class="album-upload-list" id="albumUploadList"></ul>
                         </div>
                     </section>
                 </div>
@@ -1316,10 +1489,12 @@ document.addEventListener('DOMContentLoaded', () => {
                             return `
                             <div class="album-manage-item">
                                 ${photo.id === coverPhotoId ? '<span class="album-cover-tag"><i class="fas fa-star"></i> Cover</span>' : ''}
+                                ${photo.id === bannerPhotoId ? '<span class="album-cover-tag album-banner-tag"><i class="fas fa-panorama"></i> Banner</span>' : ''}
                                 ${isVideo
-                                    ? `<video src="${escapeAttr(photo.url)}" muted playsinline preload="metadata"></video>`
-                                    : `<img src="${escapeAttr(photo.url)}" alt="${escapeAttr(photo.name || '')}" loading="lazy">`}
+                                    ? `<video data-album-src="${escapeAttr(photo.url)}" muted playsinline preload="none"></video>`
+                                    : `<img data-album-src="${escapeAttr(photo.url)}" alt="${escapeAttr(photo.name || '')}" loading="lazy" decoding="async">`}
                                 <div class="album-manage-actions">
+                                    <button class="btn btn-secondary btn-sm" data-banner-photo="${escapeAttr(photo.id)}"><i class="fas fa-panorama"></i> Banner</button>
                                     ${isVideo ? '' : `<button class="btn btn-secondary btn-sm" data-cover-photo="${escapeAttr(photo.id)}"><i class="fas fa-star"></i> Cover</button>`}
                                     <button class="btn btn-secondary btn-sm" data-delete-photo="${escapeAttr(photo.id)}" aria-label="Delete ${isVideo ? 'video' : 'photo'}"><i class="fas fa-trash"></i></button>
                                 </div>
@@ -1382,92 +1557,243 @@ document.addEventListener('DOMContentLoaded', () => {
                 loadPage('manage_album', { id }, true);
             };
 
-            document.getElementById('albumUploadBtn').onclick = async () => {
-                const input = document.getElementById('albumPhotoInput');
-                const status = document.getElementById('albumUploadStatus');
-                const files = Array.from(input.files || []);
-                if (!files.length) return showToast('Choose photos or videos first', 'error');
+            const albumUploadInput = document.getElementById('albumPhotoInput');
+            const albumDropzone = document.getElementById('albumDropzone');
+            const albumUploadPanel = document.getElementById('albumUploadPanel');
+            const albumUploadList = document.getElementById('albumUploadList');
+            const albumUploadButton = document.getElementById('albumUploadBtn');
+            const albumUploadClear = document.getElementById('albumUploadClear');
+            let queuedAlbumFiles = [];
+            let albumUploadTotalBytes = 0;
 
-                const button = document.getElementById('albumUploadBtn');
-                button.disabled = true;
+            const updateOverallProgress = (bytes, label) => {
+                const total = albumUploadTotalBytes;
+                const percent = total ? Math.max(0, Math.min(100, Math.round((bytes / total) * 100))) : 0;
+                const bar = document.getElementById('albumUploadBar');
+                const barWrap = document.getElementById('albumUploadBarWrap');
+                const percentEl = document.getElementById('albumUploadPercent');
+                const labelEl = document.getElementById('albumUploadLabel');
+                const bytesEl = document.getElementById('albumUploadBytes');
+                if (bar) bar.style.width = `${percent}%`;
+                if (percentEl) percentEl.textContent = `${percent}%`;
+                if (barWrap) barWrap.setAttribute('aria-valuenow', String(percent));
+                if (label && labelEl) labelEl.textContent = label;
+                if (bytesEl) bytesEl.textContent = total
+                    ? `${formatFileSize(Math.min(bytes, total))} of ${formatFileSize(total)}`
+                    : '';
+            };
+
+            // Each queued file gets a row with its own bar, percentage and part counter.
+            const updateQueueItem = (index, { percent, status, detail, tone = '' } = {}) => {
+                const item = albumUploadList && albumUploadList.querySelector(`[data-upload-index="${index}"]`);
+                if (!item) return;
+                if (percent !== undefined) {
+                    const fill = item.querySelector('.album-upload-item-fill');
+                    if (fill) fill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+                }
+                const statusEl = item.querySelector('.album-upload-item-status');
+                const detailEl = item.querySelector('.album-upload-item-detail');
+                if (status && statusEl) statusEl.textContent = status;
+                if (detail && detailEl) detailEl.textContent = detail;
+                item.classList.remove('is-active', 'is-done', 'is-error');
+                if (tone) item.classList.add(tone);
+            };
+
+            const renderUploadQueue = () => {
+                if (!albumUploadInput || !albumUploadPanel) return;
+                albumUploadPanel.hidden = queuedAlbumFiles.length === 0;
+                albumUploadButton.disabled = queuedAlbumFiles.length === 0;
+                if (albumUploadClear) {
+                    albumUploadClear.hidden = queuedAlbumFiles.length === 0;
+                    albumUploadClear.disabled = false;
+                }
+                albumUploadTotalBytes = queuedAlbumFiles
+                    .filter(file => file.size <= albumFileLimit(file))
+                    .reduce((sum, file) => sum + file.size, 0);
+
+                if (!queuedAlbumFiles.length) {
+                    albumUploadList.innerHTML = '';
+                    updateOverallProgress(0, 'Ready to upload');
+                    return;
+                }
+
+                albumUploadList.innerHTML = queuedAlbumFiles.map((file, index) => {
+                    const video = albumIsVideoFile(file);
+                    const tooBig = file.size > albumFileLimit(file);
+                    return `
+                    <li class="album-upload-item${tooBig ? ' is-error' : ''}" data-upload-index="${index}">
+                        <div class="album-upload-item-head">
+                            <span class="album-upload-name"><i class="fas ${video ? 'fa-film' : 'fa-image'}"></i>${escapeHtml(file.name)}</span>
+                            <span class="album-upload-item-status">${tooBig ? 'Too large' : formatFileSize(file.size)}</span>
+                        </div>
+                        <div class="album-upload-item-track"><span class="album-upload-item-fill"></span></div>
+                        <div class="album-upload-item-detail">${tooBig ? `Over the ${video ? '2 GB' : '20 MB'} limit` : 'Waiting to upload'}</div>
+                    </li>`;
+                }).join('');
+                updateOverallProgress(0, `${queuedAlbumFiles.length} file${queuedAlbumFiles.length === 1 ? '' : 's'} ready`);
+            };
+
+            albumUploadInput.addEventListener('change', () => {
+                queuedAlbumFiles = Array.from(albumUploadInput.files || []);
+                renderUploadQueue();
+            });
+
+            if (albumDropzone) {
+                ['dragenter', 'dragover'].forEach(type => albumDropzone.addEventListener(type, (event) => {
+                    event.preventDefault();
+                    albumDropzone.classList.add('is-dragover');
+                }));
+                ['dragleave', 'drop'].forEach(type => albumDropzone.addEventListener(type, (event) => {
+                    event.preventDefault();
+                    albumDropzone.classList.remove('is-dragover');
+                }));
+                albumDropzone.addEventListener('drop', (event) => {
+                    const dropped = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
+                    if (!dropped.length) return;
+                    queuedAlbumFiles = dropped;
+                    renderUploadQueue();
+                });
+            }
+
+            if (albumUploadClear) {
+                albumUploadClear.onclick = () => {
+                    queuedAlbumFiles = [];
+                    albumUploadInput.value = '';
+                    renderUploadQueue();
+                };
+            }
+
+            albumUploadButton.onclick = async () => {
+                if (!queuedAlbumFiles.length) return showToast('Choose photos or videos first', 'error');
+                const files = queuedAlbumFiles.slice();
+                const uploadable = files.filter(file => file.size <= albumFileLimit(file));
+                if (!uploadable.length) return showToast('Those files are over the size limit', 'error');
+
+                albumUploadButton.disabled = true;
+                if (albumUploadClear) albumUploadClear.disabled = true;
+                albumUploadInput.disabled = true;
+                albumUploadTotalBytes = uploadable.reduce((sum, file) => sum + file.size, 0);
+
+                let finishedBytes = 0;
                 let uploaded = 0;
+
+                updateOverallProgress(0, 'Starting upload');
+
                 for (let i = 0; i < files.length; i += 1) {
                     const file = files[i];
-                    const isVideo = /\.(mp4|m4v|mov|webm|ogv)$/i.test(file.name);
-                    const maxBytes = (isVideo ? 2 * 1024 : 20) * 1024 * 1024;
-                    if (file.size > maxBytes) {
-                        showToast(`${file.name} is larger than ${isVideo ? '2 GB' : '20 MB'}`, 'error');
-                        continue;
-                    }
-                    status.textContent = `Uploading ${i + 1}/${files.length}: ${file.name}`;
-
-                    // A single request cannot carry more than ~100 MB, so large videos
-                    // go up in parts like the shiur uploader does.
-                    if (file.size > 20 * 1024 * 1024) {
-                        const prepared = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/uploads`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ name: file.name })
+                    if (file.size > albumFileLimit(file)) {
+                        updateQueueItem(i, {
+                            status: 'Too large',
+                            detail: `Over the ${albumIsVideoFile(file) ? '2 GB' : '20 MB'} limit`,
+                            tone: 'is-error'
                         });
-                        if (!prepared.ok || !prepared.data || !prepared.data.uploadId) {
-                            showToast((prepared.data && prepared.data.error) || `Unable to start uploading ${file.name}`, 'error');
-                            continue;
-                        }
-
-                        const { r2Key, uploadId } = prepared.data;
-                        let parts;
-                        try {
-                            parts = await uploadMultipartParts({
-                                file,
-                                r2Key,
-                                uploadId,
-                                headers: { 'Content-Type': 'application/octet-stream' },
-                                partUrlFor: (partNumber) => `${MAIN_API_URL}/api/admin/albums/${encodeURIComponent(id)}/uploads/part?key=${encodeURIComponent(r2Key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`,
-                                onProgress: (completed, total) => {
-                                    status.textContent = `${file.name}: ${completed}/${total} parts`;
-                                }
-                            });
-                        } catch (error) {
-                            await abortMultipartUpload({
-                                r2Key,
-                                uploadId,
-                                endpoint: `/api/admin/albums/${encodeURIComponent(id)}/uploads/abort`
-                            });
-                            showToast(error.message || `Unable to upload ${file.name}`, 'error');
-                            continue;
-                        }
-
-                        const completed = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/uploads/complete`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ key: r2Key, uploadId, parts })
-                        });
-                        if (!completed.ok) {
-                            showToast((completed.data && completed.data.error) || `Unable to finish ${file.name}`, 'error');
-                            continue;
-                        }
-                        uploaded += 1;
                         continue;
                     }
 
-                    const result = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/photos?name=${encodeURIComponent(file.name)}`, {
-                        method: 'PUT',
-                        headers: { 'Content-Type': file.type || 'application/octet-stream' },
-                        body: file
-                    });
-                    if (!result.ok) {
-                        showToast((result.data && result.data.error) || `Unable to upload ${file.name}`, 'error');
-                    } else {
-                        uploaded += 1;
+                    const startBytes = finishedBytes;
+                    let lastBytes = 0;
+                    updateQueueItem(i, { percent: 0, status: '0%', detail: 'Starting…', tone: 'is-active' });
+                    updateOverallProgress(startBytes, `Uploading ${i + 1} of ${files.length}: ${file.name}`);
+
+                    const reportBytes = (loaded) => {
+                        lastBytes = Math.max(lastBytes, Math.min(loaded, file.size));
+                        const percent = Math.round((lastBytes / file.size) * 100);
+                        updateQueueItem(i, { percent, status: `${percent}%` });
+                        updateOverallProgress(startBytes + lastBytes);
+                    };
+                    const totalParts = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_SIZE));
+
+                    try {
+                        // A single request cannot carry more than ~100 MB, so large videos
+                        // go up in parts like the shiur uploader does.
+                        if (file.size > 20 * 1024 * 1024) {
+                            const prepared = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/uploads`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ name: file.name })
+                            });
+                            if (!prepared.ok || !prepared.data || !prepared.data.uploadId) {
+                                throw new Error((prepared.data && prepared.data.error) || 'Unable to start the upload');
+                            }
+
+                            const { r2Key, uploadId } = prepared.data;
+                            let parts;
+                            try {
+                                parts = await uploadMultipartParts({
+                                    file,
+                                    r2Key,
+                                    uploadId,
+                                    headers: { 'Content-Type': 'application/octet-stream' },
+                                    partUrlFor: (partNumber) => `${MAIN_API_URL}/api/admin/albums/${encodeURIComponent(id)}/uploads/part?key=${encodeURIComponent(r2Key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`,
+                                    onProgress: (completedParts, total, detail) => {
+                                        if (detail && detail.uploadedBytes !== undefined) reportBytes(detail.uploadedBytes);
+                                        updateQueueItem(i, { detail: `Part ${Math.min(completedParts + 1, total)} of ${total}` });
+                                    },
+                                    onPartProgress: (partNumber, loaded, partSize) => {
+                                        updateQueueItem(i, {
+                                            detail: `Part ${partNumber} of ${totalParts} · ${Math.round((loaded / partSize) * 100)}%`
+                                        });
+                                    }
+                                });
+                            } catch (error) {
+                                await abortMultipartUpload({
+                                    r2Key,
+                                    uploadId,
+                                    endpoint: `/api/admin/albums/${encodeURIComponent(id)}/uploads/abort`
+                                });
+                                throw error;
+                            }
+
+                            const completed = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/uploads/complete`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ key: r2Key, uploadId, parts })
+                            });
+                            if (!completed.ok) {
+                                throw new Error((completed.data && completed.data.error) || 'Unable to finish the upload');
+                            }
+                        } else {
+                            const send = () => xhrSend({
+                                url: `${MAIN_API_URL}/api/admin/albums/${encodeURIComponent(id)}/photos?name=${encodeURIComponent(file.name)}`,
+                                method: 'PUT',
+                                body: file,
+                                headers: {
+                                    'Content-Type': file.type || 'application/octet-stream',
+                                    ...getAuthHeaders()
+                                },
+                                onUploadProgress: reportBytes
+                            });
+                            let response = await send();
+                            if (response.status === 401 && await ensureAdminCredential(true)) response = await send();
+                            if (!response.ok) {
+                                throw new Error((response.data && response.data.error) || `Upload failed (HTTP ${response.status})`);
+                            }
+                        }
+                    } catch (error) {
+                        finishedBytes += file.size;
+                        updateQueueItem(i, { status: 'Failed', detail: error.message || 'Upload failed', tone: 'is-error' });
+                        updateOverallProgress(finishedBytes);
+                        continue;
                     }
+
+                    uploaded += 1;
+                    finishedBytes += file.size;
+                    updateQueueItem(i, { percent: 100, status: 'Uploaded', detail: formatFileSize(file.size), tone: 'is-done' });
+                    updateOverallProgress(finishedBytes);
                 }
-                button.disabled = false;
-                input.value = '';
+
+                albumUploadButton.disabled = false;
+                if (albumUploadClear) albumUploadClear.disabled = false;
+                albumUploadInput.disabled = false;
+                albumUploadInput.value = '';
+
                 if (uploaded) {
+                    updateOverallProgress(albumUploadTotalBytes, `Uploaded ${uploaded} of ${files.length}`);
+                    queuedAlbumFiles = [];
                     showToast(`Uploaded ${uploaded} item${uploaded === 1 ? '' : 's'}`);
                     loadPage('manage_album', { id }, true);
                 } else {
-                    status.textContent = 'Nothing was uploaded.';
+                    updateOverallProgress(0, 'Nothing was uploaded');
                 }
             };
 
@@ -1486,6 +1812,37 @@ document.addEventListener('DOMContentLoaded', () => {
                 };
             });
 
+            document.querySelectorAll('[data-banner-photo]').forEach(button => {
+                button.onclick = async () => {
+                    const result = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/banner`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ photoId: button.dataset.bannerPhoto })
+                    });
+                    if (!result.ok) {
+                        return showToast((result.data && result.data.error) || 'Unable to set the banner', 'error');
+                    }
+                    showToast('Album banner updated');
+                    loadPage('manage_album', { id }, true);
+                };
+            });
+
+            const clearBannerButton = document.getElementById('albumClearBanner');
+            if (clearBannerButton) {
+                clearBannerButton.onclick = async () => {
+                    const result = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/banner`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ photoId: '' })
+                    });
+                    if (!result.ok) {
+                        return showToast((result.data && result.data.error) || 'Unable to reset the banner', 'error');
+                    }
+                    showToast('Banner reset to the album thumbnail');
+                    loadPage('manage_album', { id }, true);
+                };
+            }
+
             document.querySelectorAll('[data-delete-photo]').forEach(button => {
                 button.onclick = async () => {
                     if (!confirm('Delete this item?')) return;
@@ -1497,6 +1854,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     loadPage('manage_album', { id }, true);
                 };
             });
+
+            setupAlbumMediaLoading(document.getElementById('albumManageGrid'));
         },
 
         community: async () => {
@@ -2758,10 +3117,15 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     function renderGoogleSignInPrompt(target, params) {
+        // Albums are member content, not an admin feature, so they get their own wording.
+        const albumTargets = ['albums', 'view_album'];
+        const isAlbumTarget = albumTargets.includes(target);
         contentArea.innerHTML = `
     <div style="max-width:400px; margin:60px auto; background:var(--bg-surface-solid); padding:30px; border-radius:var(--radius-md); border:1px solid var(--border-light); text-align:center;">
-        <h3>Sign In Required</h3>
-        <p style="color:var(--text-muted); margin:12px 0 20px;">Please sign in with Google to access admin features.</p>
+        <h3>${isAlbumTarget ? 'Sign In to View Albums' : 'Sign In Required'}</h3>
+        <p style="color:var(--text-muted); margin:12px 0 20px;">${isAlbumTarget
+            ? 'Sign in with Google to view the albums. Anyone signed in can browse them; a password is only needed for albums that have one.'
+            : 'Please sign in with Google to access admin features.'}</p>
         <div id="googleSignInModal" style="display:flex; justify-content:center;"></div>
     </div>
 `;
