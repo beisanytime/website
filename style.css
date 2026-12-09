@@ -473,3 +473,64 @@ label { display: block; margin-bottom: 6px; color: var(--text-muted); font-size:
     #app-content > div[style*="background:var(--bg-surface-solid)"] > div[style*="border-bottom"] button { flex: 0 0 auto; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+
+/* --------------------------------------------------------------------------
+   Albums
+   -------------------------------------------------------------------------- */
+.album-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 18px; }
+.album-card { display: block; overflow: hidden; color: inherit; text-decoration: none; background: var(--bg-surface-solid); border: 1px solid var(--border-light); border-radius: var(--radius-lg); transition: transform .2s ease, box-shadow .2s ease, border-color .2s ease; }
+.album-card:hover { transform: translateY(-3px); border-color: var(--border-hover); box-shadow: var(--shadow-lg); }
+.album-cover { position: relative; overflow: hidden; aspect-ratio: 4 / 3; background: var(--bg-surface-hover); }
+.album-cover img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.album-cover-empty { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; color: var(--text-faint); font-size: 2rem; }
+.album-lock-badge { position: absolute; top: 10px; left: 10px; display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 999px; background: rgba(7, 16, 26, .72); color: #fff; font-size: .7rem; font-weight: 600; letter-spacing: .02em; }
+.album-card-body { padding: 14px 16px 16px; }
+.album-card-body h3 { margin: 0 0 4px; font-size: 1rem; line-height: 1.35; }
+.album-card-body span { color: var(--text-muted); font-size: .8rem; }
+.album-detail-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
+.album-detail-head h1 { margin: 10px 0 6px; }
+.album-detail-head p { max-width: 680px; color: var(--text-muted); }
+.album-count { color: var(--text-muted); font-size: .85rem; }
+.album-loading { display: flex; align-items: center; justify-content: center; min-height: 240px; color: var(--text-muted); font-size: 1.4rem; }
+.album-photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 8px; }
+.album-photo { aspect-ratio: 1; padding: 0; overflow: hidden; background: var(--bg-surface-hover); border: 0; border-radius: var(--radius-sm); cursor: zoom-in; }
+.album-photo img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .25s ease; }
+.album-photo:hover img { transform: scale(1.04); }
+.album-lock-card { max-width: 420px; margin: 48px auto; padding: 34px 28px; text-align: center; background: var(--bg-surface-solid); border: 1px solid var(--border-light); border-radius: var(--radius-lg); box-shadow: var(--shadow-md); }
+.album-lock-icon { display: inline-flex; align-items: center; justify-content: center; width: 56px; height: 56px; margin-bottom: 14px; border-radius: 50%; background: rgba(59, 130, 246, .12); color: var(--color-accent); font-size: 1.35rem; }
+.album-lock-card p { color: var(--text-muted); }
+.album-lock-desc { margin-top: 6px; }
+.album-unlock-form { display: flex; gap: 8px; margin-top: 18px; }
+.album-unlock-form input { flex: 1; min-width: 0; }
+.album-unlock-error { min-height: 1.2em; margin-top: 10px; color: var(--color-danger); font-size: .85rem; }
+.album-lightbox { position: fixed; inset: 0; z-index: 6000; display: flex; align-items: center; justify-content: center; padding: 28px; background: rgba(4, 9, 15, .94); }
+.album-lightbox figure { max-width: min(1200px, 92vw); max-height: 90vh; margin: 0; text-align: center; }
+.album-lightbox img { max-width: 100%; max-height: 82vh; object-fit: contain; border-radius: 6px; }
+.album-lightbox figcaption { margin-top: 10px; color: rgba(255, 255, 255, .7); font-size: .85rem; }
+.album-lightbox-close { position: absolute; top: 16px; right: 20px; border: 0; background: transparent; color: #fff; font-size: 2rem; line-height: 1; cursor: pointer; }
+.album-lightbox-nav { position: absolute; top: 50%; display: flex; align-items: center; justify-content: center; width: 48px; height: 48px; transform: translateY(-50%); border: 1px solid rgba(255, 255, 255, .25); border-radius: 50%; background: rgba(255, 255, 255, .08); color: #fff; cursor: pointer; }
+.album-lightbox-nav.prev { left: 18px; }
+.album-lightbox-nav.next { right: 18px; }
+.album-create-form { display: grid; grid-template-columns: 2fr 2fr 1.5fr auto; gap: 10px; align-items: center; padding: 18px; }
+.album-edit-form { display: grid; gap: 14px; padding: 18px; }
+.album-edit-form label { display: grid; gap: 6px; font-size: .85rem; font-weight: 600; }
+.album-edit-form .album-check { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.album-edit-form .btn { justify-self: start; }
+.album-upload-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 18px; }
+.album-manage-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; padding: 18px; }
+.album-manage-item { position: relative; overflow: hidden; background: var(--bg-surface-solid); border: 1px solid var(--border-light); border-radius: var(--radius-md); }
+.album-manage-item img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
+.album-manage-actions { display: flex; gap: 6px; padding: 8px; }
+.album-cover-tag { position: absolute; top: 8px; left: 8px; display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; background: rgba(7, 16, 26, .72); color: #fff; font-size: .68rem; font-weight: 600; }
+.album-thumb-placeholder { display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 1.1rem; }
+.album-viewers .admin-row + .admin-row { border-top: 1px solid var(--border-light); }
+
+@media (max-width: 768px) {
+    .album-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .album-photo-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+    .album-create-form { grid-template-columns: 1fr; }
+    .album-lightbox { padding: 12px; }
+    .album-lightbox-nav { width: 40px; height: 40px; }
+    .album-lightbox-nav.prev { left: 8px; }
+    .album-lightbox-nav.next { right: 8px; }
+}

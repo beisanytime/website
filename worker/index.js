@@ -20,18 +20,26 @@
  *                    GET|PUT  /api/users/:email
  *                    POST /api/ban
  *   Community feed   GET|POST /api/posts, DELETE /api/posts/:id
+ *   Albums           GET  /api/albums | /api/albums/:id | /api/album-media
+ *                    POST /api/albums/:id/unlock
+ *                    GET|POST /api/admin/albums, PUT|DELETE /api/admin/albums/:id
+ *                    PUT  /api/admin/albums/:id/photos
+ *                    DELETE /api/admin/albums/:id/photos/:photoId
+ *                    POST /api/admin/albums/:id/cover
+ *                    GET  /api/admin/albums/:id/views
  *   Fallback         everything else is proxied to the legacy KV worker.
  *
  * Bindings
- *   NEW_VIDEO_BUCKET (R2)  DB (D1)
+ *   NEW_VIDEO_BUCKET (R2)  ALBUM_BUCKET (R2)  DB (D1)
  *   VIEWS_KV  LIKES_KV  COMMENTS_KV  USERS_KV  BANS_KV  UPLOAD_LOGS_KV (KV)
  *
  * Secrets / vars
- *   ADMIN_EMAILS      comma-separated admin Google addresses (default joshuacalvert1@gmail.com)
- *   GOOGLE_CLIENT_ID  ID-token audience (defaults to the public web client id)
- *   ALLOWED_ORIGINS   comma-separated origins; unset keeps "*"
- *   R2_PUBLIC_URL     public R2 domain (default https://r2.beisanytime.com)
- *   ADMIN_API_KEY     optional secret accepted as X-Admin-Key for social admin actions
+ *   ADMIN_EMAILS        comma-separated admin Google addresses (default joshuacalvert1@gmail.com)
+ *   GOOGLE_CLIENT_ID    ID-token audience (defaults to the public web client id)
+ *   ALLOWED_ORIGINS     comma-separated origins; unset keeps "*"
+ *   R2_PUBLIC_URL       public R2 domain (default https://r2.beisanytime.com)
+ *   ADMIN_API_KEY       optional secret accepted as X-Admin-Key for social admin actions
+ *   ALBUM_TOKEN_SECRET  required for albums; signs unlock tokens and photo URLs
  *
  * Identity: callers prove who they are with a Google ID token in
  * `Authorization: Bearer <id_token>`. The token is verified here against Google's
@@ -59,6 +67,26 @@ const OLD_WORKER_URL = 'https://beis-anytime-api.beisanytime.workers.dev';
 const MAX_POST_LENGTH = 5000;
 const MAX_COMMENT_LENGTH = 2000;
 const MAX_DISPLAY_NAME_LENGTH = 80;
+
+// --- Albums ------------------------------------------------------------------
+// Album photos live in their own R2 bucket under albums/<albumId>/, keeping the
+// video filename convention. Metadata, membership and view reports live in D1.
+// <img> tags cannot send Authorization, so photo URLs carry a short-lived HMAC.
+const ALBUM_KEY_PREFIX = 'albums/';
+const ALBUM_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+const ALBUM_MEDIA_TTL_MS = 60 * 60 * 1000;
+const ALBUM_UNLOCK_WINDOW_MS = 15 * 60 * 1000;
+const ALBUM_UNLOCK_MAX_FAILURES = 10;
+const ALBUM_PBKDF2_ITERATIONS = 100000;
+const ALBUM_MAX_PHOTO_BYTES = 20 * 1024 * 1024;
+const ALBUM_ID_PATTERN = /^[a-z0-9-]{1,64}$/;
+const ALBUM_PHOTO_TYPES = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif'
+};
 
 // --- Google ID token verification -------------------------------------------
 
@@ -344,6 +372,269 @@ const authenticateAdmin = async (request, env) => {
   return { ok: true, email, name: payload.name || email };
 };
 
+// --- Album helpers -----------------------------------------------------------
+// Album tables are created on first use, the same way admins and sessions are.
+let albumSchemaReady = null;
+
+const ensureAlbumSchema = (env) => {
+  if (!env || !env.DB) return Promise.resolve();
+  if (!albumSchemaReady) {
+    albumSchemaReady = (async () => {
+      await env.DB.batch([
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS albums (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          description TEXT,
+          cover_photo_id TEXT,
+          password_hash TEXT,
+          password_version INTEGER NOT NULL DEFAULT 1,
+          created_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`),
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS album_photos (
+          id TEXT PRIMARY KEY,
+          album_id TEXT NOT NULL,
+          r2_key TEXT NOT NULL,
+          filename TEXT NOT NULL,
+          content_type TEXT NOT NULL DEFAULT 'image/jpeg',
+          size INTEGER NOT NULL DEFAULT 0,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          uploaded_by TEXT,
+          created_at TEXT NOT NULL
+        )`),
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_album_photos_album ON album_photos (album_id, sort_order)'),
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS album_views (
+          id INTEGER PRIMARY KEY,
+          album_id TEXT NOT NULL,
+          email TEXT NOT NULL,
+          name TEXT,
+          first_viewed_at TEXT NOT NULL,
+          last_viewed_at TEXT NOT NULL,
+          view_count INTEGER NOT NULL DEFAULT 1
+        )`),
+        env.DB.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_album_views_person ON album_views (album_id, email)'),
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS album_unlock_attempts (
+          album_id TEXT NOT NULL,
+          email TEXT NOT NULL,
+          window_start INTEGER NOT NULL,
+          failures INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (album_id, email)
+        )`)
+      ]);
+    })().catch(error => {
+      albumSchemaReady = null;
+      throw error;
+    });
+  }
+  return albumSchemaReady;
+};
+
+const bytesToBase64 = (bytes) => {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+};
+
+const bytesToBase64Url = (bytes) => bytesToBase64(bytes)
+  .replace(/\+/g, '-')
+  .replace(/\//g, '_')
+  .replace(/=+$/, '');
+
+const textToBase64Url = (text) => bytesToBase64Url(new TextEncoder().encode(text));
+
+const base64UrlToText = (value) => new TextDecoder().decode(base64UrlToBytes(value));
+
+// Album routes need this secret; without it album tokens and photo URLs are refused
+// rather than signed with a predictable fallback.
+const getAlbumSecret = (env) => {
+  const secret = env && env.ALBUM_TOKEN_SECRET;
+  return typeof secret === 'string' && secret.trim().length >= 16 ? secret.trim() : null;
+};
+
+const hmacBase64Url = async (secret, message) => {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+  return bytesToBase64Url(new Uint8Array(signature));
+};
+
+const deriveAlbumPassword = async (password, salt, iterations) => {
+  const material = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+    material,
+    256
+  );
+  return new Uint8Array(bits);
+};
+
+// Format: pbkdf2$<iterations>$<salt>$<hash>. Keeping the cost inside the value
+// means the iteration count can be raised later without breaking old albums.
+const hashAlbumPassword = async (password) => {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const derived = await deriveAlbumPassword(password, salt, ALBUM_PBKDF2_ITERATIONS);
+  return `pbkdf2$${ALBUM_PBKDF2_ITERATIONS}$${bytesToBase64(salt)}$${bytesToBase64(derived)}`;
+};
+
+const verifyAlbumPassword = async (password, stored) => {
+  if (typeof stored !== 'string' || !stored) return false;
+  const [scheme, iterationsText, saltText, hashText] = stored.split('$');
+  if (scheme !== 'pbkdf2') return false;
+  const iterations = Number.parseInt(iterationsText, 10);
+  if (!Number.isInteger(iterations) || iterations < 1000) return false;
+  try {
+    const derived = await deriveAlbumPassword(password, base64UrlToBytes(saltText), iterations);
+    return timingSafeEqual(bytesToBase64(derived), hashText);
+  } catch (error) {
+    return false;
+  }
+};
+
+const createAlbumToken = async (secret, albumId, email, passwordVersion) => {
+  const payload = textToBase64Url(JSON.stringify({
+    a: albumId,
+    e: email,
+    v: Number(passwordVersion) || 0,
+    x: Date.now() + ALBUM_TOKEN_TTL_MS
+  }));
+  const signature = await hmacBase64Url(secret, `album-token:${payload}`);
+  return `${payload}.${signature}`;
+};
+
+const readAlbumToken = async (secret, token, albumId, email) => {
+  if (!token) return null;
+  const [payload, signature] = String(token).split('.');
+  if (!payload || !signature) return null;
+  const expected = await hmacBase64Url(secret, `album-token:${payload}`);
+  if (!timingSafeEqual(signature, expected)) return null;
+  let claims;
+  try { claims = JSON.parse(base64UrlToText(payload)); } catch (error) { return null; }
+  if (!claims || claims.a !== albumId || claims.e !== email) return null;
+  if (!Number.isFinite(Number(claims.x)) || Number(claims.x) <= Date.now()) return null;
+  return claims;
+};
+
+// One expiry for the whole response, one signature per photo.
+const albumMediaSigner = (secret, origin) => {
+  const expiresAt = Date.now() + ALBUM_MEDIA_TTL_MS;
+  return async (albumId, photoId) => {
+    const signature = await hmacBase64Url(secret, `album-media:${albumId}:${photoId}:${expiresAt}`);
+    return `${origin}/api/album-media?a=${encodeURIComponent(albumId)}&k=${encodeURIComponent(photoId)}&e=${expiresAt}&s=${signature}`;
+  };
+};
+
+const sanitizeAlbumPhotoName = (value) => {
+  const raw = String(value || '').split(/[\\/]/).pop().trim();
+  const match = raw.match(/\.([A-Za-z0-9]+)$/);
+  const ext = match ? match[1].toLowerCase() : '';
+  const contentType = ALBUM_PHOTO_TYPES[ext];
+  if (!contentType) return null;
+  const stem = raw.slice(0, raw.length - ext.length - 1)
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/_{2,}/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 80) || 'photo';
+  return { stem, ext, contentType, filename: `${stem}.${ext}` };
+};
+
+const slugifyAlbumTitle = (title) => String(title || '')
+  .toLowerCase()
+  .replace(/[^a-z0-9\s-]/g, '')
+  .trim()
+  .replace(/\s+/g, '-')
+  .replace(/-{2,}/g, '-')
+  .slice(0, 40)
+  .replace(/^-+|-+$/g, '');
+
+const albumRandomSuffix = () => {
+  const bytes = new Uint8Array(4);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+};
+
+const getAlbumRow = async (env, albumId) => {
+  await ensureAlbumSchema(env);
+  return await env.DB.prepare('SELECT * FROM albums WHERE id = ?').bind(albumId).first();
+};
+
+const listAlbumObjectKeys = async (env, albumId) => {
+  const keys = [];
+  let cursor;
+  do {
+    const page = await env.ALBUM_BUCKET.list({ prefix: `${ALBUM_KEY_PREFIX}${albumId}/`, cursor });
+    (page.objects || []).forEach(object => keys.push(object.key));
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return keys;
+};
+
+const recordAlbumView = async (env, albumId, claims) => {
+  const email = String(claims.email).toLowerCase();
+  const name = claims.name || email;
+  const now = new Date().toISOString();
+  const existing = await env.DB.prepare(
+    'SELECT id FROM album_views WHERE album_id = ? AND email = ?'
+  ).bind(albumId, email).first();
+  if (existing) {
+    await env.DB.prepare(
+      'UPDATE album_views SET last_viewed_at = ?, view_count = view_count + 1, name = ? WHERE id = ?'
+    ).bind(now, name, existing.id).run();
+  } else {
+    await env.DB.prepare(
+      `INSERT INTO album_views (album_id, email, name, first_viewed_at, last_viewed_at, view_count)
+       VALUES (?, ?, ?, ?, ?, 1)`
+    ).bind(albumId, email, name, now, now).run();
+  }
+};
+
+// Returns seconds to wait, or 0 when the caller may try a password.
+const albumUnlockRetryAfter = async (env, albumId, email) => {
+  const row = await env.DB.prepare(
+    'SELECT window_start, failures FROM album_unlock_attempts WHERE album_id = ? AND email = ?'
+  ).bind(albumId, email).first();
+  if (!row) return 0;
+  const elapsed = Date.now() - Number(row.window_start);
+  if (elapsed > ALBUM_UNLOCK_WINDOW_MS) return 0;
+  if (Number(row.failures) < ALBUM_UNLOCK_MAX_FAILURES) return 0;
+  return Math.max(1, Math.ceil((ALBUM_UNLOCK_WINDOW_MS - elapsed) / 1000));
+};
+
+const recordAlbumUnlockFailure = async (env, albumId, email) => {
+  const now = Date.now();
+  const row = await env.DB.prepare(
+    'SELECT window_start, failures FROM album_unlock_attempts WHERE album_id = ? AND email = ?'
+  ).bind(albumId, email).first();
+  const fresh = !row || now - Number(row.window_start) > ALBUM_UNLOCK_WINDOW_MS;
+  const windowStart = fresh ? now : Number(row.window_start);
+  const failures = fresh ? 1 : Number(row.failures) + 1;
+  await env.DB.prepare(
+    `INSERT INTO album_unlock_attempts (album_id, email, window_start, failures)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(album_id, email) DO UPDATE SET
+       window_start = excluded.window_start,
+       failures = excluded.failures`
+  ).bind(albumId, email, windowStart, failures).run();
+};
+
+const clearAlbumUnlockFailures = async (env, albumId, email) => {
+  await env.DB.prepare(
+    'DELETE FROM album_unlock_attempts WHERE album_id = ? AND email = ?'
+  ).bind(albumId, email).run();
+};
+
 // --- KV JSON helpers (social data) ------------------------------------------
 
 const getKVJson = async (kv, key) => {
@@ -433,7 +724,7 @@ export default {
       "Access-Control-Allow-Origin": allowOrigin,
       "Vary": "Origin",
       "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Range, Authorization, X-User-Email, X-Admin-Key, X-User-Name",
+      "Access-Control-Allow-Headers": "Content-Type, Range, Authorization, X-User-Email, X-Admin-Key, X-User-Name, X-Album-Token",
       // Every upload part is its own URL, so each one preflights. Letting browsers cache
       // the preflight removes an extra round trip before each 25 MB part.
       "Access-Control-Max-Age": "7200",
@@ -809,6 +1100,454 @@ export default {
       } catch (err) {
         return json({ error: err.message }, 500);
       }
+    }
+
+    // ============================================================
+    // ALBUMS: private photo albums (R2 bytes + D1 metadata)
+    // ============================================================
+
+    // --- Route: GET|HEAD /api/album-media ---
+    // <img> tags cannot send an Authorization header, so album detail hands out
+    // short-lived signed URLs. The signature binds the album, photo and expiry.
+    if (path === "/api/album-media" && (method === "GET" || method === "HEAD")) {
+      const secret = getAlbumSecret(env);
+      if (!env.DB || !env.ALBUM_BUCKET || !secret) {
+        return new Response("Album storage is not configured", { status: 500, headers: corsHeaders });
+      }
+      const albumId = url.searchParams.get("a") || '';
+      const photoId = url.searchParams.get("k") || '';
+      const expiresAt = Number(url.searchParams.get("e"));
+      const signature = url.searchParams.get("s") || '';
+      if (!ALBUM_ID_PATTERN.test(albumId) || !photoId || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+        return new Response("Link expired", { status: 403, headers: corsHeaders });
+      }
+      const expected = await hmacBase64Url(secret, `album-media:${albumId}:${photoId}:${expiresAt}`);
+      if (!timingSafeEqual(signature, expected)) {
+        return new Response("Invalid link", { status: 403, headers: corsHeaders });
+      }
+      try {
+        await ensureAlbumSchema(env);
+        const photo = await env.DB.prepare(
+          'SELECT r2_key, content_type FROM album_photos WHERE id = ? AND album_id = ?'
+        ).bind(photoId, albumId).first();
+        if (!photo) return new Response("Not found", { status: 404, headers: corsHeaders });
+        const object = await env.ALBUM_BUCKET.get(photo.r2_key);
+        if (!object) return new Response("Not found", { status: 404, headers: corsHeaders });
+        const headers = new Headers(corsHeaders);
+        headers.set("Content-Type", photo.content_type || "image/jpeg");
+        headers.set("Content-Length", String(object.size));
+        headers.set("ETag", object.httpEtag);
+        headers.set("Cache-Control", "private, no-store");
+        headers.set("Content-Disposition", "inline");
+        return new Response(method === "HEAD" ? null : object.body, { headers });
+      } catch (error) {
+        console.error('Unable to serve album photo:', error);
+        return new Response("Unable to read photo", { status: 502, headers: corsHeaders });
+      }
+    }
+
+    if (isApi && parts[1] === 'albums') {
+      if (!env.DB || !env.ALBUM_BUCKET) return json({ error: 'Album storage is not configured' }, 500);
+      const secret = getAlbumSecret(env);
+      if (!secret) return json({ error: 'ALBUM_TOKEN_SECRET is not set on the worker' }, 500);
+      await ensureAlbumSchema(env);
+
+      // Albums are for signed-in members only, password or not.
+      const claims = await getIdentity();
+      if (!claims || !claims.email) return json({ error: 'Sign in required' }, 401);
+      const viewerEmail = String(claims.email).toLowerCase();
+      const viewerIsAdmin = await isAdminEmail(viewerEmail, env);
+      const signPhoto = albumMediaSigner(secret, url.origin);
+
+      // GET /api/albums — the album shelf.
+      if (parts.length === 2 && method === 'GET') {
+        const { results } = await env.DB.prepare(
+          `SELECT a.*,
+             (SELECT COUNT(*) FROM album_photos p WHERE p.album_id = a.id) AS photo_count
+           FROM albums a ORDER BY a.created_at DESC`
+        ).all();
+        const albums = [];
+        for (const row of results || []) {
+          const locked = !!row.password_hash;
+          // A locked album does not reveal its cover until the password is entered.
+          const coverUrl = (!locked || viewerIsAdmin) && row.cover_photo_id
+            ? await signPhoto(row.id, row.cover_photo_id)
+            : null;
+          albums.push({
+            id: row.id,
+            title: row.title,
+            description: row.description || '',
+            locked,
+            coverUrl,
+            photoCount: Number(row.photo_count || 0),
+            createdAt: row.created_at,
+            updatedAt: row.updated_at
+          });
+        }
+        return json({ albums });
+      }
+
+      const albumId = parts[2] ? decodePart(parts[2]) : '';
+      if (!ALBUM_ID_PATTERN.test(albumId)) return json({ error: 'Album not found' }, 404);
+
+      // GET /api/albums/:id — photos plus signed URLs. Records the viewer.
+      if (parts.length === 3 && method === 'GET') {
+        const album = await getAlbumRow(env, albumId);
+        if (!album) return json({ error: 'Album not found' }, 404);
+        const locked = !!album.password_hash;
+        if (locked && !viewerIsAdmin) {
+          const tokenClaims = await readAlbumToken(
+            secret,
+            request.headers.get('X-Album-Token') || '',
+            albumId,
+            viewerEmail
+          );
+          if (!tokenClaims || Number(tokenClaims.v) !== Number(album.password_version)) {
+            return json({
+              error: 'Album password required',
+              locked: true,
+              album: { id: album.id, title: album.title, description: album.description || '' }
+            }, 403);
+          }
+        }
+
+        const { results } = await env.DB.prepare(
+          'SELECT * FROM album_photos WHERE album_id = ? ORDER BY sort_order ASC, created_at ASC'
+        ).bind(albumId).all();
+        const photos = [];
+        for (const photo of results || []) {
+          photos.push({
+            id: photo.id,
+            name: photo.filename,
+            url: await signPhoto(albumId, photo.id),
+            createdAt: photo.created_at
+          });
+        }
+        const coverPhotoId = album.cover_photo_id || (photos[0] && photos[0].id) || null;
+        const coverMatch = coverPhotoId ? photos.find(photo => photo.id === coverPhotoId) : null;
+        const coverUrl = coverMatch ? coverMatch.url : (coverPhotoId ? await signPhoto(albumId, coverPhotoId) : null);
+
+        // Admin previews would otherwise pad the viewer report they read.
+        if (!viewerIsAdmin) {
+          try {
+            await recordAlbumView(env, albumId, claims);
+          } catch (error) {
+            console.error('Unable to record album view:', error);
+          }
+        }
+
+        return json({
+          album: {
+            id: album.id,
+            title: album.title,
+            description: album.description || '',
+            locked,
+            coverPhotoId,
+            coverUrl,
+            photos
+          }
+        });
+      }
+
+      // POST /api/albums/:id/unlock { password }
+      if (parts.length === 4 && parts[3] === 'unlock' && method === 'POST') {
+        const album = await getAlbumRow(env, albumId);
+        if (!album) return json({ error: 'Album not found' }, 404);
+
+        // Open albums (and admins) need no password.
+        if (!album.password_hash || viewerIsAdmin) {
+          return json({
+            success: true,
+            unlocked: true,
+            albumToken: await createAlbumToken(secret, albumId, viewerEmail, album.password_version)
+          });
+        }
+
+        const retryAfter = await albumUnlockRetryAfter(env, albumId, viewerEmail);
+        if (retryAfter) {
+          return new Response(JSON.stringify({ error: 'Too many incorrect passwords. Try again later.' }), {
+            status: 429,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json', 'Retry-After': String(retryAfter) }
+          });
+        }
+
+        let body;
+        try { body = await request.json(); } catch (error) { return json({ error: 'Invalid JSON' }, 400); }
+        const password = typeof (body && body.password) === 'string' ? body.password : '';
+        if (!password) return json({ error: 'Enter the album password' }, 400);
+
+        if (!(await verifyAlbumPassword(password, album.password_hash))) {
+          await recordAlbumUnlockFailure(env, albumId, viewerEmail);
+          return json({ error: 'Incorrect password' }, 403);
+        }
+
+        await clearAlbumUnlockFailures(env, albumId, viewerEmail);
+        return json({
+          success: true,
+          albumToken: await createAlbumToken(secret, albumId, viewerEmail, album.password_version),
+          expiresAt: Date.now() + ALBUM_TOKEN_TTL_MS
+        });
+      }
+
+      return json({ error: 'Not found' }, 404);
+    }
+
+    // --- Admin album routes ---
+    if (isApi && parts[1] === 'admin' && parts[2] === 'albums') {
+      if (!env.DB || !env.ALBUM_BUCKET) return json({ error: 'Album storage is not configured' }, 500);
+      const secret = getAlbumSecret(env);
+      if (!secret) return json({ error: 'ALBUM_TOKEN_SECRET is not set on the worker' }, 500);
+      if (!(await verifyAdminAccess(request))) return json({ error: 'Unauthorized' }, 401);
+      await ensureAlbumSchema(env);
+      const adminEmail = await getIdentityEmail();
+      const signPhoto = albumMediaSigner(secret, url.origin);
+
+      // GET /api/admin/albums
+      if (parts.length === 3 && method === 'GET') {
+        const { results } = await env.DB.prepare(
+          `SELECT a.*,
+             (SELECT COUNT(*) FROM album_photos p WHERE p.album_id = a.id) AS photo_count,
+             (SELECT COUNT(*) FROM album_views v WHERE v.album_id = a.id) AS viewer_count
+           FROM albums a ORDER BY a.created_at DESC`
+        ).all();
+        const albums = [];
+        for (const row of results || []) {
+          albums.push({
+            id: row.id,
+            title: row.title,
+            description: row.description || '',
+            locked: !!row.password_hash,
+            coverPhotoId: row.cover_photo_id || null,
+            coverUrl: row.cover_photo_id ? await signPhoto(row.id, row.cover_photo_id) : null,
+            photoCount: Number(row.photo_count || 0),
+            viewerCount: Number(row.viewer_count || 0),
+            createdAt: row.created_at,
+            updatedAt: row.updated_at
+          });
+        }
+        return json({ albums });
+      }
+
+      // POST /api/admin/albums { title, description, password }
+      if (parts.length === 3 && method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch (error) { return json({ error: 'Invalid JSON' }, 400); }
+        const title = typeof body?.title === 'string' ? body.title.trim().slice(0, 120) : '';
+        if (!title) return json({ error: 'An album title is required' }, 400);
+        const description = typeof body?.description === 'string' ? body.description.trim().slice(0, 2000) : '';
+        const password = typeof body?.password === 'string' ? body.password.trim() : '';
+        if (password && password.length < 4) return json({ error: 'Album passwords need at least 4 characters' }, 400);
+        if (password.length > 200) return json({ error: 'That password is too long' }, 400);
+
+        const base = slugifyAlbumTitle(title) || 'album';
+        let albumId = `${base}-${albumRandomSuffix()}`;
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const clash = await env.DB.prepare('SELECT id FROM albums WHERE id = ?').bind(albumId).first();
+          if (!clash) break;
+          albumId = `${base}-${albumRandomSuffix()}`;
+        }
+
+        const now = new Date().toISOString();
+        await env.DB.prepare(
+          `INSERT INTO albums (id, title, description, cover_photo_id, password_hash, password_version, created_by, created_at, updated_at)
+           VALUES (?, ?, ?, NULL, ?, 1, ?, ?, ?)`
+        ).bind(
+          albumId,
+          title,
+          description,
+          password ? await hashAlbumPassword(password) : null,
+          adminEmail || '',
+          now,
+          now
+        ).run();
+
+        return json({ success: true, album: { id: albumId, title, description, locked: !!password } }, 201);
+      }
+
+      const albumId = parts[3] ? decodePart(parts[3]) : '';
+      if (!ALBUM_ID_PATTERN.test(albumId)) return json({ error: 'Album not found' }, 404);
+
+      // PUT /api/admin/albums/:id { title, description, password, coverPhotoId }
+      if (parts.length === 4 && method === 'PUT') {
+        const album = await getAlbumRow(env, albumId);
+        if (!album) return json({ error: 'Album not found' }, 404);
+        let body;
+        try { body = await request.json(); } catch (error) { return json({ error: 'Invalid JSON' }, 400); }
+
+        const fields = [];
+        const params = [];
+
+        if (typeof body?.title === 'string') {
+          const title = body.title.trim().slice(0, 120);
+          if (!title) return json({ error: 'An album title is required' }, 400);
+          fields.push('title = ?');
+          params.push(title);
+        }
+        if (typeof body?.description === 'string') {
+          fields.push('description = ?');
+          params.push(body.description.trim().slice(0, 2000));
+        }
+        if (typeof body?.password === 'string') {
+          const password = body.password.trim();
+          if (password && password.length < 4) return json({ error: 'Album passwords need at least 4 characters' }, 400);
+          if (password.length > 200) return json({ error: 'That password is too long' }, 400);
+          // Bumping the version invalidates every outstanding unlock token.
+          fields.push('password_hash = ?', 'password_version = password_version + 1');
+          params.push(password ? await hashAlbumPassword(password) : null);
+        }
+        if (body && Object.prototype.hasOwnProperty.call(body, 'coverPhotoId')) {
+          const coverPhotoId = body.coverPhotoId ? String(body.coverPhotoId) : null;
+          if (coverPhotoId) {
+            const photo = await env.DB.prepare(
+              'SELECT id FROM album_photos WHERE id = ? AND album_id = ?'
+            ).bind(coverPhotoId, albumId).first();
+            if (!photo) return json({ error: 'That photo is not in this album' }, 400);
+          }
+          fields.push('cover_photo_id = ?');
+          params.push(coverPhotoId);
+        }
+        if (!fields.length) return json({ error: 'Nothing to update' }, 400);
+
+        fields.push('updated_at = ?');
+        params.push(new Date().toISOString());
+        params.push(albumId);
+        await env.DB.prepare(`UPDATE albums SET ${fields.join(', ')} WHERE id = ?`).bind(...params).run();
+        return json({ success: true });
+      }
+
+      // DELETE /api/admin/albums/:id — removes the album, its rows and its objects.
+      if (parts.length === 4 && method === 'DELETE') {
+        const keys = await listAlbumObjectKeys(env, albumId);
+        for (let i = 0; i < keys.length; i += 1000) {
+          await env.ALBUM_BUCKET.delete(keys.slice(i, i + 1000));
+        }
+        await env.DB.batch([
+          env.DB.prepare('DELETE FROM album_photos WHERE album_id = ?').bind(albumId),
+          env.DB.prepare('DELETE FROM album_views WHERE album_id = ?').bind(albumId),
+          env.DB.prepare('DELETE FROM album_unlock_attempts WHERE album_id = ?').bind(albumId),
+          env.DB.prepare('DELETE FROM albums WHERE id = ?').bind(albumId)
+        ]);
+        return json({ success: true, deletedPhotos: keys.length });
+      }
+
+      // POST /api/admin/albums/:id/cover { photoId }
+      if (parts.length === 5 && parts[4] === 'cover' && method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch (error) { return json({ error: 'Invalid JSON' }, 400); }
+        const photoId = body && body.photoId ? String(body.photoId) : '';
+        const photo = await env.DB.prepare(
+          'SELECT id FROM album_photos WHERE id = ? AND album_id = ?'
+        ).bind(photoId, albumId).first();
+        if (!photo) return json({ error: 'Photo not found in this album' }, 404);
+        await env.DB.prepare('UPDATE albums SET cover_photo_id = ?, updated_at = ? WHERE id = ?')
+          .bind(photoId, new Date().toISOString(), albumId).run();
+        return json({ success: true });
+      }
+
+      // PUT /api/admin/albums/:id/photos?name=<file name> — raw image body.
+      if (parts.length === 5 && parts[4] === 'photos' && method === 'PUT') {
+        const album = await getAlbumRow(env, albumId);
+        if (!album) return json({ error: 'Album not found' }, 404);
+
+        const parsed = sanitizeAlbumPhotoName(url.searchParams.get('name'));
+        if (!parsed) return json({ error: 'Upload a JPG, PNG, WebP or GIF image' }, 415);
+
+        const contentLength = Number(request.headers.get('Content-Length') || 0);
+        if (contentLength > ALBUM_MAX_PHOTO_BYTES) {
+          return json({ error: 'Photos must be 20 MB or smaller' }, 413);
+        }
+        let declaredType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+        // Some browsers and cameras report image/jpg for a .jpg file.
+        if (declaredType === 'image/jpg') declaredType = 'image/jpeg';
+        if (declaredType && declaredType !== parsed.contentType && declaredType !== 'application/octet-stream') {
+          return json({ error: 'The file type does not match the file extension' }, 415);
+        }
+
+        // Keep both files when two uploads share a name.
+        let filename = parsed.filename;
+        let key = `${ALBUM_KEY_PREFIX}${albumId}/${filename}`;
+        for (let suffix = 2; suffix <= 50; suffix += 1) {
+          const clash = await env.DB.prepare('SELECT id FROM album_photos WHERE r2_key = ?').bind(key).first();
+          if (!clash) break;
+          filename = `${parsed.stem}-${suffix}.${parsed.ext}`;
+          key = `${ALBUM_KEY_PREFIX}${albumId}/${filename}`;
+        }
+
+        const object = await env.ALBUM_BUCKET.put(key, request.body, {
+          httpMetadata: { contentType: parsed.contentType }
+        });
+        if (Number(object.size) > ALBUM_MAX_PHOTO_BYTES) {
+          await env.ALBUM_BUCKET.delete(key);
+          return json({ error: 'Photos must be 20 MB or smaller' }, 413);
+        }
+
+        const photoId = crypto.randomUUID();
+        const nextOrder = await env.DB.prepare(
+          'SELECT COALESCE(MAX(sort_order), 0) + 1 AS next FROM album_photos WHERE album_id = ?'
+        ).bind(albumId).first();
+        await env.DB.prepare(
+          `INSERT INTO album_photos (id, album_id, r2_key, filename, content_type, size, sort_order, uploaded_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          photoId,
+          albumId,
+          key,
+          filename,
+          parsed.contentType,
+          Number(object.size || 0),
+          Number(nextOrder && nextOrder.next) || 1,
+          adminEmail || '',
+          new Date().toISOString()
+        ).run();
+
+        if (!album.cover_photo_id) {
+          await env.DB.prepare('UPDATE albums SET cover_photo_id = ?, updated_at = ? WHERE id = ?')
+            .bind(photoId, new Date().toISOString(), albumId).run();
+        }
+
+        return json({
+          success: true,
+          photo: { id: photoId, name: filename, url: await signPhoto(albumId, photoId) }
+        }, 201);
+      }
+
+      // DELETE /api/admin/albums/:id/photos/:photoId
+      if (parts.length === 6 && parts[4] === 'photos' && method === 'DELETE') {
+        const photoId = decodePart(parts[5]);
+        const photo = await env.DB.prepare(
+          'SELECT id, r2_key FROM album_photos WHERE id = ? AND album_id = ?'
+        ).bind(photoId, albumId).first();
+        if (!photo) return json({ error: 'Photo not found' }, 404);
+
+        await env.ALBUM_BUCKET.delete(photo.r2_key);
+        await env.DB.prepare('DELETE FROM album_photos WHERE id = ?').bind(photoId).run();
+        await env.DB.prepare(
+          'UPDATE albums SET cover_photo_id = NULL, updated_at = ? WHERE id = ? AND cover_photo_id = ?'
+        ).bind(new Date().toISOString(), albumId, photoId).run();
+        return json({ success: true });
+      }
+
+      // GET /api/admin/albums/:id/views
+      if (parts.length === 5 && parts[4] === 'views' && method === 'GET') {
+        const album = await getAlbumRow(env, albumId);
+        if (!album) return json({ error: 'Album not found' }, 404);
+        const { results } = await env.DB.prepare(
+          `SELECT email, name, first_viewed_at, last_viewed_at, view_count
+           FROM album_views WHERE album_id = ? ORDER BY last_viewed_at DESC`
+        ).bind(albumId).all();
+        return json({
+          album: { id: album.id, title: album.title },
+          viewers: (results || []).map(row => ({
+            email: row.email,
+            name: row.name || row.email,
+            firstViewedAt: row.first_viewed_at,
+            lastViewedAt: row.last_viewed_at,
+            viewCount: Number(row.view_count || 0)
+          }))
+        });
+      }
+
+      return json({ error: 'Not found' }, 404);
     }
 
     // ============================================================

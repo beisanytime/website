@@ -785,6 +785,131 @@ document.addEventListener('DOMContentLoaded', () => {
         container.querySelectorAll('img[data-src]').forEach(img => imageObserver.observe(img));
     };
 
+    // --- Albums ---
+    const ALBUM_TOKENS_KEY = 'albumTokens';
+
+    const getAlbumTokens = () => {
+        try {
+            const parsed = JSON.parse(localStorage.getItem(ALBUM_TOKENS_KEY) || '{}');
+            return parsed && typeof parsed === 'object' ? parsed : {};
+        } catch (error) {
+            return {};
+        }
+    };
+
+    const getAlbumToken = (albumId) => getAlbumTokens()[albumId] || '';
+
+    const setAlbumToken = (albumId, token) => {
+        const tokens = getAlbumTokens();
+        if (token) tokens[albumId] = token;
+        else delete tokens[albumId];
+        try { localStorage.setItem(ALBUM_TOKENS_KEY, JSON.stringify(tokens)); } catch (error) { }
+    };
+
+    // Album routes take the normal credential plus, for locked albums, the unlock token.
+    const albumFetch = async (endpoint, options = {}, albumId) => {
+        const headers = { ...options.headers, ...getAuthHeaders() };
+        const token = albumId ? getAlbumToken(albumId) : '';
+        if (token) headers['X-Album-Token'] = token;
+        try {
+            const res = await fetch(`${MAIN_API_URL}${endpoint}`, { ...options, headers, cache: 'no-store' });
+            const data = await res.json().catch(() => null);
+            return { ok: res.ok, status: res.status, data };
+        } catch (error) {
+            console.error(error);
+            return { ok: false, status: 0, data: null };
+        }
+    };
+
+    const renderAlbumLock = (album, albumId) => {
+        contentArea.innerHTML = `
+    <div class="album-lock-card">
+        <div class="album-lock-icon"><i class="fas fa-lock"></i></div>
+        <h1>${escapeHtml(album.title || 'Locked album')}</h1>
+        ${album.description ? `<p class="album-lock-desc">${escapeHtml(album.description)}</p>` : ''}
+        <p>This album is password protected.</p>
+        <form id="albumUnlockForm" class="album-unlock-form">
+            <input type="password" id="albumUnlockPassword" placeholder="Album password" autocomplete="current-password" required>
+            <button type="submit" class="btn btn-primary" id="albumUnlockBtn">Unlock</button>
+        </form>
+        <p id="albumUnlockError" class="album-unlock-error" role="alert"></p>
+    </div>`;
+
+        const form = document.getElementById('albumUnlockForm');
+        form.onsubmit = async (event) => {
+            event.preventDefault();
+            const input = document.getElementById('albumUnlockPassword');
+            const error = document.getElementById('albumUnlockError');
+            const button = document.getElementById('albumUnlockBtn');
+            error.textContent = '';
+            button.disabled = true;
+            button.textContent = 'Checking…';
+
+            const result = await albumFetch(`/api/albums/${encodeURIComponent(albumId)}/unlock`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password: input.value })
+            });
+
+            if (result.ok && result.data && result.data.albumToken) {
+                setAlbumToken(albumId, result.data.albumToken);
+                loadPage('view_album', { id: albumId }, true);
+                return;
+            }
+
+            button.disabled = false;
+            button.textContent = 'Unlock';
+            error.textContent = (result.data && result.data.error) || 'Unable to unlock this album';
+            input.select();
+        };
+    };
+
+    const openAlbumLightbox = (photos, startIndex = 0) => {
+        if (!Array.isArray(photos) || !photos.length) return;
+        let index = Math.max(0, Math.min(startIndex, photos.length - 1));
+
+        const overlay = document.createElement('div');
+        overlay.className = 'album-lightbox';
+        overlay.innerHTML = `
+            <button class="album-lightbox-close" aria-label="Close">&times;</button>
+            <button class="album-lightbox-nav prev" aria-label="Previous photo"><i class="fas fa-chevron-left"></i></button>
+            <figure><img src="" alt=""><figcaption></figcaption></figure>
+            <button class="album-lightbox-nav next" aria-label="Next photo"><i class="fas fa-chevron-right"></i></button>`;
+
+        const image = overlay.querySelector('img');
+        const caption = overlay.querySelector('figcaption');
+        const navs = overlay.querySelectorAll('.album-lightbox-nav');
+        const show = () => {
+            const photo = photos[index];
+            image.src = photo.url;
+            image.alt = photo.name || '';
+            caption.textContent = photos.length > 1 ? `${index + 1} / ${photos.length}` : '';
+        };
+        const close = () => {
+            document.removeEventListener('keydown', onKey);
+            overlay.remove();
+        };
+        const step = (delta) => {
+            index = (index + delta + photos.length) % photos.length;
+            show();
+        };
+        const onKey = (event) => {
+            if (event.key === 'Escape') close();
+            else if (event.key === 'ArrowLeft') step(-1);
+            else if (event.key === 'ArrowRight') step(1);
+        };
+
+        overlay.querySelector('.album-lightbox-close').onclick = close;
+        overlay.querySelector('.prev').onclick = () => step(-1);
+        overlay.querySelector('.next').onclick = () => step(1);
+        overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+        if (photos.length < 2) navs.forEach(nav => { nav.style.display = 'none'; });
+
+        document.addEventListener('keydown', onKey);
+        document.body.appendChild(overlay);
+        show();
+    };
+
     // --- Page Logic ---
     const pages = {
         home: async () => {
@@ -858,6 +983,434 @@ document.addEventListener('DOMContentLoaded', () => {
             const filtered = data.filter(s => marks.includes(s.id));
             contentArea.innerHTML = `<h1 style="margin-bottom:30px;">Watch Later</h1><div class="grid-videos"></div>`;
             renderVideoGrid(filtered, contentArea.querySelector('.grid-videos'));
+        },
+
+        albums: async () => {
+            if (!currentUser) return renderGoogleSignInPrompt('albums');
+            if (!(await ensureAdminCredential())) return renderGoogleSignInPrompt('albums');
+
+            contentArea.innerHTML = `
+                <div class="album-detail-head">
+                    <div>
+                        <h1>Albums</h1>
+                        <p>Photo albums from the Beis.</p>
+                    </div>
+                </div>
+                <div class="album-grid" id="albumGrid">
+                    <div class="skeleton" style="height: 220px;"></div>
+                    <div class="skeleton" style="height: 220px;"></div>
+                    <div class="skeleton" style="height: 220px;"></div>
+                </div>`;
+
+            const result = await albumFetch('/api/albums');
+            if (result.status === 401) return renderGoogleSignInPrompt('albums');
+
+            const grid = document.getElementById('albumGrid');
+            if (!grid) return;
+
+            const albums = result.ok && result.data && Array.isArray(result.data.albums)
+                ? result.data.albums
+                : null;
+            if (!albums) {
+                grid.outerHTML = `<div class="empty-state"><div class="empty-icon"><i class="fas fa-images"></i></div><h3>Albums unavailable</h3><p style="color:var(--text-muted);">${escapeHtml((result.data && result.data.error) || 'Try again in a moment.')}</p></div>`;
+                return;
+            }
+            if (!albums.length) {
+                grid.outerHTML = `<div class="empty-state"><div class="empty-icon"><i class="fas fa-images"></i></div><h3>No albums yet</h3><p style="color:var(--text-muted);">Check back soon.</p></div>`;
+                return;
+            }
+
+            grid.innerHTML = albums.map(album => `
+                <a href="#" class="album-card" data-album-id="${escapeAttr(album.id)}">
+                    <div class="album-cover">
+                        ${album.coverUrl
+                            ? `<img src="${escapeAttr(album.coverUrl)}" alt="" loading="lazy">`
+                            : `<div class="album-cover-empty"><i class="fas fa-images"></i></div>`}
+                        ${album.locked ? `<span class="album-lock-badge"><i class="fas fa-lock"></i> Locked</span>` : ''}
+                    </div>
+                    <div class="album-card-body">
+                        <h3>${escapeHtml(album.title)}</h3>
+                        <span>${album.photoCount} photo${album.photoCount === 1 ? '' : 's'}</span>
+                    </div>
+                </a>`).join('');
+        },
+
+        view_album: async ({ id }) => {
+            if (!id) return loadPage('albums');
+            if (!currentUser) return renderGoogleSignInPrompt('view_album', { id });
+            if (!(await ensureAdminCredential())) return renderGoogleSignInPrompt('view_album', { id });
+
+            contentArea.innerHTML = `<div class="album-loading"><i class="fas fa-spinner fa-spin"></i></div>`;
+            const result = await albumFetch(`/api/albums/${encodeURIComponent(id)}`, {}, id);
+
+            if (result.status === 401) return renderGoogleSignInPrompt('view_album', { id });
+            if (result.status === 403 && result.data && result.data.locked) {
+                renderAlbumLock(result.data.album || { id }, id);
+                return;
+            }
+            if (!result.ok || !result.data || !result.data.album) {
+                contentArea.innerHTML = `
+                    <div class="empty-state">
+                        <div class="empty-icon"><i class="fas fa-images"></i></div>
+                        <h3>Album unavailable</h3>
+                        <p style="color:var(--text-muted);">${escapeHtml((result.data && result.data.error) || 'Try again in a moment.')}</p>
+                        <button class="btn btn-secondary" onclick="loadPage('albums')">Back to albums</button>
+                    </div>`;
+                return;
+            }
+
+            const album = result.data.album;
+            const photos = Array.isArray(album.photos) ? album.photos : [];
+            contentArea.innerHTML = `
+                <div class="album-detail-head">
+                    <div>
+                        <button class="btn btn-secondary btn-sm" onclick="loadPage('albums')"><i class="fas fa-arrow-left"></i> Albums</button>
+                        <h1>${escapeHtml(album.title)}</h1>
+                        ${album.description ? `<p>${escapeHtml(album.description)}</p>` : ''}
+                        <span class="album-count">${photos.length} photo${photos.length === 1 ? '' : 's'}</span>
+                    </div>
+                </div>
+                ${photos.length
+                    ? `<div class="album-photo-grid" id="albumPhotoGrid">${photos.map((photo, index) => `
+                        <button class="album-photo" data-photo-index="${index}" aria-label="Open photo ${index + 1}">
+                            <img src="${escapeAttr(photo.url)}" alt="${escapeAttr(photo.name || '')}" loading="lazy">
+                        </button>`).join('')}</div>`
+                    : `<div class="empty-state"><div class="empty-icon"><i class="fas fa-images"></i></div><h3>No photos yet</h3><p style="color:var(--text-muted);">This album is still empty.</p></div>`}`;
+
+            const grid = document.getElementById('albumPhotoGrid');
+            if (grid) {
+                grid.addEventListener('click', (event) => {
+                    const button = event.target.closest('.album-photo');
+                    if (button) openAlbumLightbox(photos, Number(button.dataset.photoIndex) || 0);
+                });
+            }
+        },
+
+        admin_albums: async () => {
+            if (!currentUser) return renderGoogleSignInPrompt('admin_albums');
+            if (!(await ensureAdminCredential())) return renderGoogleSignInPrompt('admin_albums');
+            if (!(await refreshAdminStatus())) return renderAdminDenied();
+
+            contentArea.innerHTML = `
+                <div class="admin-hero">
+                    <div>
+                        <h1>Photo Albums</h1>
+                        <p>Private albums for the Beis. Only signed-in members can open them.</p>
+                    </div>
+                    <div class="admin-hero-actions">
+                        <button class="btn btn-secondary" id="albumAdminBack"><i class="fas fa-arrow-left"></i> Dashboard</button>
+                    </div>
+                </div>
+
+                <section class="admin-panel">
+                    <div class="admin-panel-head">
+                        <div>
+                            <h2>New album</h2>
+                            <p class="admin-panel-sub">Create it, then add photos.</p>
+                        </div>
+                    </div>
+                    <form id="albumCreateForm" class="album-create-form">
+                        <input type="text" id="albumTitle" placeholder="Album title" maxlength="120" required>
+                        <input type="text" id="albumDescription" placeholder="Description (optional)" maxlength="200">
+                        <input type="password" id="albumPassword" placeholder="Password (optional)" autocomplete="new-password">
+                        <button type="submit" class="btn btn-primary"><i class="fas fa-plus"></i> Create album</button>
+                    </form>
+                </section>
+
+                <section class="admin-panel">
+                    <div class="admin-panel-head">
+                        <div>
+                            <h2>Albums</h2>
+                            <p class="admin-panel-sub" id="albumAdminSub">Loading…</p>
+                        </div>
+                    </div>
+                    <div id="albumAdminList" class="admin-panel-body">
+                        <div class="admin-empty"><i class="fas fa-spinner fa-spin"></i> Loading albums…</div>
+                    </div>
+                </section>`;
+
+            document.getElementById('albumAdminBack').onclick = () => loadPage('admin');
+
+            document.getElementById('albumCreateForm').onsubmit = async (event) => {
+                event.preventDefault();
+                const title = document.getElementById('albumTitle').value.trim();
+                if (!title) return;
+                const result = await adminRequest('/api/admin/albums', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        title,
+                        description: document.getElementById('albumDescription').value.trim(),
+                        password: document.getElementById('albumPassword').value
+                    })
+                });
+                if (!result.ok || !result.data || !result.data.album) {
+                    return showToast((result.data && result.data.error) || 'Unable to create album', 'error');
+                }
+                showToast('Album created');
+                loadPage('manage_album', { id: result.data.album.id });
+            };
+
+            const list = document.getElementById('albumAdminList');
+            const sub = document.getElementById('albumAdminSub');
+            const result = await adminRequest('/api/admin/albums');
+            const albums = result.ok && result.data && Array.isArray(result.data.albums) ? result.data.albums : [];
+
+            if (sub) sub.textContent = `${albums.length} album${albums.length === 1 ? '' : 's'}`;
+            if (!list) return;
+            if (!albums.length) {
+                list.innerHTML = `<div class="admin-empty"><i class="fas fa-images"></i> No albums yet.</div>`;
+                return;
+            }
+
+            list.innerHTML = albums.map(album => `
+                <div class="admin-row">
+                    ${album.coverUrl
+                        ? `<img class="admin-row-thumb" src="${escapeAttr(album.coverUrl)}" alt="" loading="lazy">`
+                        : `<div class="admin-row-thumb album-thumb-placeholder"><i class="fas fa-images"></i></div>`}
+                    <div class="admin-row-main">
+                        <div class="admin-row-title">${escapeHtml(album.title)}</div>
+                        <div class="admin-row-meta">
+                            <span>${album.photoCount} photo${album.photoCount === 1 ? '' : 's'}</span>
+                            <span>${album.viewerCount} viewer${album.viewerCount === 1 ? '' : 's'}</span>
+                            ${album.locked ? '<span class="admin-badge"><i class="fas fa-lock"></i> Password</span>' : '<span class="admin-badge">Members only</span>'}
+                        </div>
+                    </div>
+                    <div class="admin-row-actions">
+                        <button class="btn btn-secondary btn-sm" data-manage-album="${escapeAttr(album.id)}"><i class="fas fa-pen"></i> Manage</button>
+                        <button class="btn btn-secondary btn-sm" data-delete-album="${escapeAttr(album.id)}"><i class="fas fa-trash"></i> Delete</button>
+                    </div>
+                </div>`).join('');
+
+            list.querySelectorAll('[data-manage-album]').forEach(button => {
+                button.onclick = () => loadPage('manage_album', { id: button.dataset.manageAlbum });
+            });
+            list.querySelectorAll('[data-delete-album]').forEach(button => {
+                button.onclick = async () => {
+                    if (!confirm('Delete this album and all of its photos?')) return;
+                    const deleted = await adminRequest(`/api/admin/albums/${encodeURIComponent(button.dataset.deleteAlbum)}`, { method: 'DELETE' });
+                    if (!deleted.ok) {
+                        return showToast((deleted.data && deleted.data.error) || 'Unable to delete album', 'error');
+                    }
+                    showToast('Album deleted');
+                    loadPage('admin_albums', {}, true);
+                };
+            });
+        },
+
+        manage_album: async ({ id }) => {
+            if (!id) return loadPage('admin_albums');
+            if (!currentUser) return renderGoogleSignInPrompt('manage_album', { id });
+            if (!(await ensureAdminCredential())) return renderGoogleSignInPrompt('manage_album', { id });
+            if (!(await refreshAdminStatus())) return renderAdminDenied();
+
+            contentArea.innerHTML = `<div class="album-loading"><i class="fas fa-spinner fa-spin"></i></div>`;
+            const [albumResult, viewsResult] = await Promise.all([
+                albumFetch(`/api/albums/${encodeURIComponent(id)}`),
+                adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/views`)
+            ]);
+
+            if (!albumResult.ok || !albumResult.data || !albumResult.data.album) {
+                contentArea.innerHTML = `
+                    <div class="empty-state">
+                        <div class="empty-icon"><i class="fas fa-images"></i></div>
+                        <h3>Album not found</h3>
+                        <button class="btn btn-secondary" onclick="loadPage('admin_albums')">Back to albums</button>
+                    </div>`;
+                return;
+            }
+
+            const album = albumResult.data.album;
+            const photos = Array.isArray(album.photos) ? album.photos : [];
+            const viewers = viewsResult.ok && viewsResult.data && Array.isArray(viewsResult.data.viewers)
+                ? viewsResult.data.viewers
+                : [];
+            const coverPhotoId = album.coverPhotoId || (photos[0] && photos[0].id) || null;
+
+            contentArea.innerHTML = `
+                <div class="admin-hero">
+                    <div>
+                        <h1>${escapeHtml(album.title)}</h1>
+                        <p>${photos.length} photo${photos.length === 1 ? '' : 's'} · ${viewers.length} viewer${viewers.length === 1 ? '' : 's'}</p>
+                    </div>
+                    <div class="admin-hero-actions">
+                        <button class="btn btn-secondary" id="manageBack"><i class="fas fa-arrow-left"></i> Albums</button>
+                        <button class="btn btn-secondary" id="manageView"><i class="fas fa-eye"></i> View album</button>
+                    </div>
+                </div>
+
+                <div class="admin-grid">
+                    <section class="admin-panel">
+                        <div class="admin-panel-head">
+                            <div>
+                                <h2>Details</h2>
+                                <p class="admin-panel-sub">Rename it or change the password.</p>
+                            </div>
+                        </div>
+                        <form id="albumEditForm" class="album-edit-form">
+                            <label>Title
+                                <input type="text" id="albumEditTitle" maxlength="120" value="${escapeAttr(album.title)}" required>
+                            </label>
+                            <label>Description
+                                <textarea id="albumEditDescription" rows="3" maxlength="2000">${escapeHtml(album.description || '')}</textarea>
+                            </label>
+                            <label>Password
+                                <input type="password" id="albumEditPassword" autocomplete="new-password" placeholder="${album.locked ? 'Leave blank to keep the current password' : 'Set a password (optional)'}">
+                            </label>
+                            <label class="album-check">
+                                <input type="checkbox" id="albumRemovePassword" ${album.locked ? '' : 'disabled'}> Remove password
+                            </label>
+                            <button type="submit" class="btn btn-primary" id="albumEditSubmit"><i class="fas fa-save"></i> Save changes</button>
+                        </form>
+                    </section>
+
+                    <section class="admin-panel">
+                        <div class="admin-panel-head">
+                            <div>
+                                <h2>Add photos</h2>
+                                <p class="admin-panel-sub">JPG, PNG, WebP or GIF up to 20 MB each.</p>
+                            </div>
+                        </div>
+                        <div class="album-upload-form">
+                            <input type="file" id="albumPhotoInput" accept="image/jpeg,image/png,image/webp,image/gif" multiple>
+                            <button class="btn btn-primary" id="albumUploadBtn"><i class="fas fa-cloud-arrow-up"></i> Upload</button>
+                            <p id="albumUploadStatus" class="admin-panel-sub" role="status"></p>
+                        </div>
+                    </section>
+                </div>
+
+                <section class="admin-panel">
+                    <div class="admin-panel-head">
+                        <div>
+                            <h2>Photos</h2>
+                            <p class="admin-panel-sub">Pick the photo used as the album cover.</p>
+                        </div>
+                    </div>
+                    <div class="album-manage-grid" id="albumManageGrid">
+                        ${photos.length ? photos.map(photo => `
+                            <div class="album-manage-item">
+                                ${photo.id === coverPhotoId ? '<span class="album-cover-tag"><i class="fas fa-star"></i> Cover</span>' : ''}
+                                <img src="${escapeAttr(photo.url)}" alt="${escapeAttr(photo.name || '')}" loading="lazy">
+                                <div class="album-manage-actions">
+                                    <button class="btn btn-secondary btn-sm" data-cover-photo="${escapeAttr(photo.id)}"><i class="fas fa-star"></i> Cover</button>
+                                    <button class="btn btn-secondary btn-sm" data-delete-photo="${escapeAttr(photo.id)}" aria-label="Delete photo"><i class="fas fa-trash"></i></button>
+                                </div>
+                            </div>`).join('') : `<div class="admin-empty"><i class="fas fa-images"></i> No photos uploaded yet.</div>`}
+                    </div>
+                </section>
+
+                <section class="admin-panel">
+                    <div class="admin-panel-head">
+                        <div>
+                            <h2>Viewers</h2>
+                            <p class="admin-panel-sub">Who opened this album, most recent first.</p>
+                        </div>
+                    </div>
+                    <div class="admin-panel-body album-viewers">
+                        ${viewers.length ? viewers.map(viewer => `
+                            <div class="admin-row">
+                                <div class="admin-row-main">
+                                    <div class="admin-row-title">${escapeHtml(viewer.name || viewer.email)}</div>
+                                    <div class="admin-row-meta">
+                                        <span>${escapeHtml(viewer.email)}</span>
+                                        <span>First ${new Date(viewer.firstViewedAt).toLocaleDateString()}</span>
+                                        <span>Last ${new Date(viewer.lastViewedAt).toLocaleString()}</span>
+                                        <span>${viewer.viewCount} view${viewer.viewCount === 1 ? '' : 's'}</span>
+                                    </div>
+                                </div>
+                            </div>`).join('') : `<div class="admin-empty"><i class="fas fa-eye-slash"></i> Nobody has viewed this album yet.</div>`}
+                    </div>
+                </section>`;
+
+            document.getElementById('manageBack').onclick = () => loadPage('admin_albums');
+            document.getElementById('manageView').onclick = () => loadPage('view_album', { id });
+
+            document.getElementById('albumEditForm').onsubmit = async (event) => {
+                event.preventDefault();
+                const payload = {
+                    title: document.getElementById('albumEditTitle').value.trim(),
+                    description: document.getElementById('albumEditDescription').value.trim()
+                };
+                const removePassword = document.getElementById('albumRemovePassword').checked;
+                const newPassword = document.getElementById('albumEditPassword').value;
+                if (removePassword) payload.password = '';
+                else if (newPassword) payload.password = newPassword;
+
+                const button = document.getElementById('albumEditSubmit');
+                button.disabled = true;
+                const result = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                button.disabled = false;
+                if (!result.ok) {
+                    return showToast((result.data && result.data.error) || 'Unable to save album', 'error');
+                }
+                // A password change invalidates the unlock token this browser holds.
+                if (payload.password !== undefined) setAlbumToken(id, '');
+                showToast('Album saved');
+                loadPage('manage_album', { id }, true);
+            };
+
+            document.getElementById('albumUploadBtn').onclick = async () => {
+                const input = document.getElementById('albumPhotoInput');
+                const status = document.getElementById('albumUploadStatus');
+                const files = Array.from(input.files || []);
+                if (!files.length) return showToast('Choose photos first', 'error');
+
+                const button = document.getElementById('albumUploadBtn');
+                button.disabled = true;
+                let uploaded = 0;
+                for (const file of files) {
+                    status.textContent = `Uploading ${uploaded + 1}/${files.length}: ${file.name}`;
+                    const result = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/photos?name=${encodeURIComponent(file.name)}`, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+                        body: file
+                    });
+                    if (!result.ok) {
+                        showToast((result.data && result.data.error) || `Unable to upload ${file.name}`, 'error');
+                    } else {
+                        uploaded += 1;
+                    }
+                }
+                button.disabled = false;
+                input.value = '';
+                if (uploaded) {
+                    showToast(`Uploaded ${uploaded} photo${uploaded === 1 ? '' : 's'}`);
+                    loadPage('manage_album', { id }, true);
+                } else {
+                    status.textContent = 'No photos were uploaded.';
+                }
+            };
+
+            document.querySelectorAll('[data-cover-photo]').forEach(button => {
+                button.onclick = async () => {
+                    const result = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/cover`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ photoId: button.dataset.coverPhoto })
+                    });
+                    if (!result.ok) {
+                        return showToast((result.data && result.data.error) || 'Unable to set the cover', 'error');
+                    }
+                    showToast('Cover updated');
+                    loadPage('manage_album', { id }, true);
+                };
+            });
+
+            document.querySelectorAll('[data-delete-photo]').forEach(button => {
+                button.onclick = async () => {
+                    if (!confirm('Delete this photo?')) return;
+                    const result = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/photos/${encodeURIComponent(button.dataset.deletePhoto)}`, { method: 'DELETE' });
+                    if (!result.ok) {
+                        return showToast((result.data && result.data.error) || 'Unable to delete the photo', 'error');
+                    }
+                    showToast('Photo deleted');
+                    loadPage('manage_album', { id }, true);
+                };
+            });
         },
 
         community: async () => {
@@ -1538,6 +2091,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 <p>Manage the library, your team and uploads from one place.</p>
             </div>
             <div class="admin-hero-actions">
+                <button class="btn btn-secondary" onclick="loadPage('admin_albums')"><i class="fas fa-folder-open"></i> Albums</button>
                 <button class="btn btn-secondary" id="refreshThumbnailsBtn"><i class="fas fa-images"></i> Refresh Thumbnails</button>
                 <button class="btn btn-primary" onclick="loadPage('upload')"><i class="fas fa-upload"></i> Upload Shiur</button>
             </div>
@@ -2117,7 +2671,7 @@ document.addEventListener('DOMContentLoaded', () => {
         },
     };
 
-    function renderGoogleSignInPrompt(target) {
+    function renderGoogleSignInPrompt(target, params) {
         contentArea.innerHTML = `
     <div style="max-width:400px; margin:60px auto; background:var(--bg-surface-solid); padding:30px; border-radius:var(--radius-md); border:1px solid var(--border-light); text-align:center;">
         <h3>Sign In Required</h3>
@@ -2134,7 +2688,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // callback stays the single initialized one.
             const onSuccess = () => {
                 window.removeEventListener('google-signin-success', onSuccess);
-                loadPage(target);
+                loadPage(target, params);
             };
             window.addEventListener('google-signin-success', onSuccess);
         } else {
@@ -2221,6 +2775,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (card && card.dataset.shiurId) {
             e.preventDefault();
             loadPage('view_shiur', { id: card.dataset.shiurId });
+        }
+
+        const albumCard = e.target.closest('.album-card');
+        if (albumCard && albumCard.dataset.albumId) {
+            e.preventDefault();
+            loadPage('view_album', { id: albumCard.dataset.albumId });
         }
     });
 

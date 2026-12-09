@@ -39,6 +39,27 @@ Social
 Community feed (D1)
 - `GET /api/posts`, `POST /api/posts` `{ content }` (admin), `DELETE /api/posts/:id` (admin)
 
+Albums (photos in `ALBUM_BUCKET`, metadata in D1; signed in)
+- `GET /api/albums` — album shelf (locked albums hide their cover)
+- `GET /api/albums/:id` — photos with short-lived signed URLs; records the viewer
+- `POST /api/albums/:id/unlock` `{ password }` — returns an `albumToken` for locked albums
+- `GET|HEAD /api/album-media?a=…&k=…&e=…&s=…` — signed photo stream (`private, no-store`)
+- Admin: `GET|POST /api/admin/albums`, `PUT|DELETE /api/admin/albums/:id`
+- Admin: `PUT /api/admin/albums/:id/photos?name=…` (raw image body), `DELETE /api/admin/albums/:id/photos/:photoId`
+- Admin: `POST /api/admin/albums/:id/cover` `{ photoId }`, `GET /api/admin/albums/:id/views`
+
+Album access is layered: the caller must be signed in, then a locked album needs its
+password. Admins skip the password. Unlock tokens are HMAC-signed, bound to the album,
+the caller's email and the album's `password_version` (bumped whenever the password
+changes, which invalidates outstanding unlocks), and last 12 hours. Ten wrong
+passwords per album/account in 15 minutes returns HTTP 429. Photo URLs are signed for
+one hour because `<img>` cannot send an `Authorization` header. Passwords are stored
+as PBKDF2-SHA256 (100k iterations, random 16-byte salt).
+
+Album object keys are `albums/<albumId>/<YYYY-MM-DD-Rabbi-Title>.jpg` — the same
+filename convention as videos, kept inside the album prefix so an album can be listed
+and deleted as a unit.
+
 Everything else is proxied to the legacy worker at `beis-anytime-api` (with credentials
 and identity headers stripped).
 
@@ -69,7 +90,8 @@ Shiur edits are overrides stored in the D1 `shiur_metadata` table and merged int
 | Binding | Type | Used for |
 | --- | --- | --- |
 | `NEW_VIDEO_BUCKET` | R2 | library videos and thumbnails |
-| `DB` | D1 | community posts, admin team, sessions and shiur metadata |
+| `ALBUM_BUCKET` | R2 | album photos, under `albums/<albumId>/` |
+| `DB` | D1 | community posts, admin team, sessions, shiur metadata, albums |
 | `VIEWS_KV` | KV | view counts |
 | `LIKES_KV` | KV | likes per shiur |
 | `COMMENTS_KV` | KV | comments per shiur |
@@ -114,10 +136,54 @@ CREATE TABLE IF NOT EXISTS sessions (
   created_at TEXT NOT NULL,
   expires_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS albums (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  description TEXT,
+  cover_photo_id TEXT,
+  password_hash TEXT,
+  password_version INTEGER NOT NULL DEFAULT 1,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS album_photos (
+  id TEXT PRIMARY KEY,
+  album_id TEXT NOT NULL,
+  r2_key TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  content_type TEXT NOT NULL DEFAULT 'image/jpeg',
+  size INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  uploaded_by TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_album_photos_album ON album_photos (album_id, sort_order);
+
+CREATE TABLE IF NOT EXISTS album_views (
+  id INTEGER PRIMARY KEY,
+  album_id TEXT NOT NULL,
+  email TEXT NOT NULL,
+  name TEXT,
+  first_viewed_at TEXT NOT NULL,
+  last_viewed_at TEXT NOT NULL,
+  view_count INTEGER NOT NULL DEFAULT 1
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_album_views_person ON album_views (album_id, email);
+
+CREATE TABLE IF NOT EXISTS album_unlock_attempts (
+  album_id TEXT NOT NULL,
+  email TEXT NOT NULL,
+  window_start INTEGER NOT NULL,
+  failures INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (album_id, email)
+);
 ```
 
-The worker also creates the `admins`, `sessions` and `shiur_metadata` tables on first
-use, so an existing deployment does not need a migration step.
+The worker also creates the `admins`, `sessions`, `shiur_metadata` and all `album*`
+tables on first use, so an existing deployment does not need a migration step.
 
 ## Variables and secrets
 
@@ -126,6 +192,7 @@ use, so an existing deployment does not need a migration step.
 - `ALLOWED_ORIGINS` — comma-separated origins; unset keeps `*`
 - `R2_PUBLIC_URL` — public R2 domain (default `https://r2.beisanytime.com`)
 - `ADMIN_API_KEY` (optional secret) — alternative to a Google identity for social admin actions
+- `ALBUM_TOKEN_SECRET` (required for albums) — signs unlock tokens and photo URLs; use a long random value
 
 ## Deploy
 
@@ -164,10 +231,33 @@ curl -X POST "https://api.beisanytime.com/api/comments/<shiur-id>" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <google-id-token>" \
   -d '{"text":"Hello"}'
+
+# Albums: the shelf needs a signed-in credential
+curl "https://api.beisanytime.com/api/albums" -H "Authorization: Bearer <token>"
+
+# Locked album: 403 with { locked: true, album }, then unlock for a token
+curl -X POST "https://api.beisanytime.com/api/albums/<album-id>/unlock" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <token>" \
+  -d '{"password":"<album-password>"}'
+curl "https://api.beisanytime.com/api/albums/<album-id>" \
+  -H "Authorization: Bearer <token>" -H "X-Album-Token: <albumToken>"
+
+# Admin: create an album, upload a photo, read the view report
+curl -X POST "https://api.beisanytime.com/api/admin/albums" \
+  -H "Content-Type: application/json" -H "Authorization: Bearer <admin-token>" \
+  -d '{"title":"Purim 2026","description":"Seuda photos","password":"optional"}'
+curl -X PUT "https://api.beisanytime.com/api/admin/albums/<album-id>/photos?name=2026-03-03-Rabbi-Hartman-Purim-01.jpg" \
+  -H "Content-Type: image/jpeg" -H "Authorization: Bearer <admin-token>" \
+  --data-binary @photo.jpg
+curl "https://api.beisanytime.com/api/admin/albums/<album-id>/views" \
+  -H "Authorization: Bearer <admin-token>"
 ```
 
 ## Still open
 
 - Comment and like writes are not rate limited.
+- Album unlock runs PBKDF2 with 100k iterations, which can exceed the free Workers
+  CPU limit; run the worker on a paid plan or lower `ALBUM_PBKDF2_ITERATIONS`.
 - The legacy `beis-anytime-api` worker is still queried for old shiurim; retire it once
   the library is fully in R2.
