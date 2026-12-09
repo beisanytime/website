@@ -462,14 +462,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const UPLOAD_CONCURRENCY = 6;
     const UPLOAD_PART_RETRIES = 3;
 
-    const uploadMultipartParts = async ({ file, r2Key, uploadId, headers, concurrency = UPLOAD_CONCURRENCY, onProgress }) => {
+    const uploadMultipartParts = async ({ file, r2Key, uploadId, headers, partUrlFor, concurrency = UPLOAD_CONCURRENCY, onProgress }) => {
         const totalParts = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_SIZE));
         const uploadedParts = new Array(totalParts);
         let nextPartIndex = 0;
         let completedParts = 0;
 
         const uploadPart = async (partNumber, chunk) => {
-            const partURL = `${MAIN_API_URL}/api/admin/upload-part?key=${encodeURIComponent(r2Key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`;
+            const partURL = partUrlFor
+                ? partUrlFor(partNumber)
+                : `${MAIN_API_URL}/api/admin/upload-part?key=${encodeURIComponent(r2Key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`;
             let lastError = null;
 
             for (let attempt = 0; attempt <= UPLOAD_PART_RETRIES; attempt += 1) {
@@ -539,9 +541,9 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     // Release a half-finished multipart upload so orphaned parts are not left in R2.
-    const abortMultipartUpload = async ({ r2Key, uploadId, headers }) => {
+    const abortMultipartUpload = async ({ r2Key, uploadId, headers, endpoint = '/api/admin/abort-upload' }) => {
         try {
-            await fetch(`${MAIN_API_URL}/api/admin/abort-upload`, {
+            await fetch(`${MAIN_API_URL}${endpoint}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', ...headers },
                 body: JSON.stringify({ r2Key, uploadId })
@@ -1290,7 +1292,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         <div class="admin-panel-head">
                             <div>
                                 <h2>Add photos &amp; videos</h2>
-                                <p class="admin-panel-sub">JPG, PNG, WebP or GIF up to 20 MB; MP4, M4V, MOV, WebM or OGV up to 90 MB.</p>
+                                <p class="admin-panel-sub">JPG, PNG, WebP or GIF up to 20 MB; MP4, M4V, MOV, WebM or OGV up to 2 GB (large videos upload in parts).</p>
                             </div>
                         </div>
                         <div class="album-upload-form">
@@ -1392,12 +1394,62 @@ document.addEventListener('DOMContentLoaded', () => {
                 for (let i = 0; i < files.length; i += 1) {
                     const file = files[i];
                     const isVideo = /\.(mp4|m4v|mov|webm|ogv)$/i.test(file.name);
-                    const maxBytes = (isVideo ? 90 : 20) * 1024 * 1024;
+                    const maxBytes = (isVideo ? 2 * 1024 : 20) * 1024 * 1024;
                     if (file.size > maxBytes) {
-                        showToast(`${file.name} is larger than ${isVideo ? '90 MB' : '20 MB'}`, 'error');
+                        showToast(`${file.name} is larger than ${isVideo ? '2 GB' : '20 MB'}`, 'error');
                         continue;
                     }
                     status.textContent = `Uploading ${i + 1}/${files.length}: ${file.name}`;
+
+                    // A single request cannot carry more than ~100 MB, so large videos
+                    // go up in parts like the shiur uploader does.
+                    if (file.size > 20 * 1024 * 1024) {
+                        const prepared = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/uploads`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ name: file.name })
+                        });
+                        if (!prepared.ok || !prepared.data || !prepared.data.uploadId) {
+                            showToast((prepared.data && prepared.data.error) || `Unable to start uploading ${file.name}`, 'error');
+                            continue;
+                        }
+
+                        const { r2Key, uploadId } = prepared.data;
+                        let parts;
+                        try {
+                            parts = await uploadMultipartParts({
+                                file,
+                                r2Key,
+                                uploadId,
+                                headers: { 'Content-Type': 'application/octet-stream' },
+                                partUrlFor: (partNumber) => `${MAIN_API_URL}/api/admin/albums/${encodeURIComponent(id)}/uploads/part?key=${encodeURIComponent(r2Key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`,
+                                onProgress: (completed, total) => {
+                                    status.textContent = `${file.name}: ${completed}/${total} parts`;
+                                }
+                            });
+                        } catch (error) {
+                            await abortMultipartUpload({
+                                r2Key,
+                                uploadId,
+                                endpoint: `/api/admin/albums/${encodeURIComponent(id)}/uploads/abort`
+                            });
+                            showToast(error.message || `Unable to upload ${file.name}`, 'error');
+                            continue;
+                        }
+
+                        const completed = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/uploads/complete`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ key: r2Key, uploadId, parts })
+                        });
+                        if (!completed.ok) {
+                            showToast((completed.data && completed.data.error) || `Unable to finish ${file.name}`, 'error');
+                            continue;
+                        }
+                        uploaded += 1;
+                        continue;
+                    }
+
                     const result = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/photos?name=${encodeURIComponent(file.name)}`, {
                         method: 'PUT',
                         headers: { 'Content-Type': file.type || 'application/octet-stream' },

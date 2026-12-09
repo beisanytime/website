@@ -79,8 +79,9 @@ const ALBUM_UNLOCK_WINDOW_MS = 15 * 60 * 1000;
 const ALBUM_UNLOCK_MAX_FAILURES = 10;
 const ALBUM_PBKDF2_ITERATIONS = 100000;
 const ALBUM_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
-// Workers reject request bodies over 100 MB, so keep videos under that ceiling.
-const ALBUM_MAX_VIDEO_BYTES = 90 * 1024 * 1024;
+// Videos over the Workers request-body limit go through the chunked upload routes,
+// so the cap is a sane storage limit rather than a single-request limit.
+const ALBUM_MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
 const ALBUM_ID_PATTERN = /^[a-z0-9-]{1,64}$/;
 const ALBUM_MEDIA_TYPES = {
   jpg: 'image/jpeg',
@@ -99,7 +100,7 @@ const albumIsVideo = (contentType) => String(contentType || '').startsWith('vide
 const albumSizeLimit = (contentType) =>
   albumIsVideo(contentType) ? ALBUM_MAX_VIDEO_BYTES : ALBUM_MAX_IMAGE_BYTES;
 const albumSizeLimitLabel = (contentType) =>
-  albumIsVideo(contentType) ? 'Videos must be 90 MB or smaller' : 'Photos must be 20 MB or smaller';
+  albumIsVideo(contentType) ? 'Videos must be 2 GB or smaller' : 'Photos must be 20 MB or smaller';
 
 // --- Google ID token verification -------------------------------------------
 
@@ -600,6 +601,48 @@ const albumRandomSuffix = () => {
 const getAlbumRow = async (env, albumId) => {
   await ensureAlbumSchema(env);
   return await env.DB.prepare('SELECT * FROM albums WHERE id = ?').bind(albumId).first();
+};
+
+// Keeps both files when two uploads share a name.
+const nextAlbumPhotoKey = async (env, albumId, parsed) => {
+  let filename = parsed.filename;
+  let key = `${ALBUM_KEY_PREFIX}${albumId}/${filename}`;
+  for (let suffix = 2; suffix <= 50; suffix += 1) {
+    const clash = await env.DB.prepare('SELECT id FROM album_photos WHERE r2_key = ?').bind(key).first();
+    if (!clash) break;
+    filename = `${parsed.stem}-${suffix}.${parsed.ext}`;
+    key = `${ALBUM_KEY_PREFIX}${albumId}/${filename}`;
+  }
+  return { filename, key };
+};
+
+const insertAlbumPhoto = async (env, { albumId, key, filename, contentType, size, uploadedBy }) => {
+  const photoId = crypto.randomUUID();
+  const nextOrder = await env.DB.prepare(
+    'SELECT COALESCE(MAX(sort_order), 0) + 1 AS next FROM album_photos WHERE album_id = ?'
+  ).bind(albumId).first();
+  await env.DB.prepare(
+    `INSERT INTO album_photos (id, album_id, r2_key, filename, content_type, size, sort_order, uploaded_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).bind(
+    photoId,
+    albumId,
+    key,
+    filename,
+    contentType,
+    Number(size || 0),
+    Number(nextOrder && nextOrder.next) || 1,
+    uploadedBy || '',
+    new Date().toISOString()
+  ).run();
+
+  // A video cannot be the album cover, so only the first photo becomes one.
+  if (!albumIsVideo(contentType)) {
+    await env.DB.prepare(
+      'UPDATE albums SET cover_photo_id = ?, updated_at = ? WHERE id = ? AND cover_photo_id IS NULL'
+    ).bind(photoId, new Date().toISOString(), albumId).run();
+  }
+  return photoId;
 };
 
 const listAlbumObjectKeys = async (env, albumId) => {
@@ -1534,15 +1577,7 @@ export default {
           return json({ error: 'The file type does not match the file extension' }, 415);
         }
 
-        // Keep both files when two uploads share a name.
-        let filename = parsed.filename;
-        let key = `${ALBUM_KEY_PREFIX}${albumId}/${filename}`;
-        for (let suffix = 2; suffix <= 50; suffix += 1) {
-          const clash = await env.DB.prepare('SELECT id FROM album_photos WHERE r2_key = ?').bind(key).first();
-          if (!clash) break;
-          filename = `${parsed.stem}-${suffix}.${parsed.ext}`;
-          key = `${ALBUM_KEY_PREFIX}${albumId}/${filename}`;
-        }
+        const { filename, key } = await nextAlbumPhotoKey(env, albumId, parsed);
 
         const object = await env.ALBUM_BUCKET.put(key, request.body, {
           httpMetadata: { contentType: parsed.contentType }
@@ -1552,30 +1587,14 @@ export default {
           return json({ error: tooLarge }, 413);
         }
 
-        const photoId = crypto.randomUUID();
-        const nextOrder = await env.DB.prepare(
-          'SELECT COALESCE(MAX(sort_order), 0) + 1 AS next FROM album_photos WHERE album_id = ?'
-        ).bind(albumId).first();
-        await env.DB.prepare(
-          `INSERT INTO album_photos (id, album_id, r2_key, filename, content_type, size, sort_order, uploaded_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          photoId,
+        const photoId = await insertAlbumPhoto(env, {
           albumId,
           key,
           filename,
-          parsed.contentType,
-          Number(object.size || 0),
-          Number(nextOrder && nextOrder.next) || 1,
-          adminEmail || '',
-          new Date().toISOString()
-        ).run();
-
-        // A video cannot be the album cover, so only the first photo becomes one.
-        if (!album.cover_photo_id && !albumIsVideo(parsed.contentType)) {
-          await env.DB.prepare('UPDATE albums SET cover_photo_id = ?, updated_at = ? WHERE id = ?')
-            .bind(photoId, new Date().toISOString(), albumId).run();
-        }
+          contentType: parsed.contentType,
+          size: Number(object.size || 0),
+          uploadedBy: adminEmail
+        });
 
         return json({
           success: true,
@@ -1586,6 +1605,118 @@ export default {
             url: await signPhoto(albumId, photoId)
           }
         }, 201);
+      }
+
+      // POST /api/admin/albums/:id/uploads { name } — start a chunked video upload
+      // so files over the Workers 100 MB request-body limit can still be stored.
+      if (parts.length === 5 && parts[4] === 'uploads' && method === 'POST') {
+        const album = await getAlbumRow(env, albumId);
+        if (!album) return json({ error: 'Album not found' }, 404);
+        let body;
+        try { body = await request.json(); } catch (error) { return json({ error: 'Invalid JSON' }, 400); }
+        const parsed = sanitizeAlbumPhotoName(body && body.name);
+        if (!parsed) {
+          return json({ error: 'Upload a JPG, PNG, WebP, GIF, MP4, M4V, MOV, WebM or OGV file' }, 415);
+        }
+        if (!albumIsVideo(parsed.contentType)) {
+          return json({ error: 'Chunked uploads are for videos; photos are sent directly' }, 400);
+        }
+
+        const { filename, key } = await nextAlbumPhotoKey(env, albumId, parsed);
+        const multipart = await env.ALBUM_BUCKET.createMultipartUpload(key, {
+          httpMetadata: { contentType: parsed.contentType }
+        });
+        return json({
+          success: true,
+          uploadId: multipart.uploadId,
+          r2Key: key,
+          filename,
+          contentType: parsed.contentType
+        }, 201);
+      }
+
+      // PUT /api/admin/albums/:id/uploads/part?key=…&uploadId=…&partNumber=…
+      if (parts.length === 6 && parts[4] === 'uploads' && parts[5] === 'part' && method === 'PUT') {
+        const key = url.searchParams.get('key') || '';
+        const uploadId = url.searchParams.get('uploadId') || '';
+        const partNumber = Number.parseInt(url.searchParams.get('partNumber'), 10);
+        if (!key.startsWith(`${ALBUM_KEY_PREFIX}${albumId}/`) || !uploadId || !Number.isInteger(partNumber) || partNumber < 1) {
+          return json({ error: 'Missing or invalid key, uploadId, or partNumber' }, 400);
+        }
+        try {
+          const multipart = env.ALBUM_BUCKET.resumeMultipartUpload(key, uploadId);
+          const part = await multipart.uploadPart(partNumber, request.body);
+          return json({ partNumber: part.partNumber, etag: part.etag });
+        } catch (error) {
+          return json({ error: error.message }, 500);
+        }
+      }
+
+      // POST /api/admin/albums/:id/uploads/complete { key, uploadId, parts }
+      if (parts.length === 6 && parts[4] === 'uploads' && parts[5] === 'complete' && method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch (error) { return json({ error: 'Invalid JSON' }, 400); }
+        const key = typeof body?.key === 'string' ? body.key : '';
+        const uploadId = typeof body?.uploadId === 'string' ? body.uploadId : '';
+        const parts = Array.isArray(body?.parts) ? body.parts : [];
+        if (!key.startsWith(`${ALBUM_KEY_PREFIX}${albumId}/`) || !uploadId || !parts.length) {
+          return json({ error: 'Missing key, uploadId, or parts' }, 400);
+        }
+
+        const normalizedParts = parts
+          .map(part => ({ partNumber: Number(part.partNumber), etag: String(part.etag || '') }))
+          .filter(part => Number.isInteger(part.partNumber) && part.partNumber > 0 && part.etag)
+          .sort((a, b) => a.partNumber - b.partNumber);
+        if (normalizedParts.length !== parts.length
+          || normalizedParts.some((part, index) => index > 0 && part.partNumber === normalizedParts[index - 1].partNumber)) {
+          return json({ error: 'Invalid or duplicate multipart parts' }, 400);
+        }
+
+        try {
+          const multipart = env.ALBUM_BUCKET.resumeMultipartUpload(key, uploadId);
+          await multipart.complete(normalizedParts);
+          const head = await env.ALBUM_BUCKET.head(key);
+          if (!head) return json({ error: 'Uploaded file not found' }, 500);
+          if (Number(head.size) > ALBUM_MAX_VIDEO_BYTES) {
+            await env.ALBUM_BUCKET.delete(key);
+            return json({ error: albumSizeLimitLabel('video/mp4') }, 413);
+          }
+
+          const filename = key.split('/').pop();
+          const parsed = sanitizeAlbumPhotoName(filename);
+          const contentType = (parsed && parsed.contentType) || 'video/mp4';
+          const photoId = await insertAlbumPhoto(env, {
+            albumId,
+            key,
+            filename,
+            contentType,
+            size: Number(head.size || 0),
+            uploadedBy: adminEmail
+          });
+          return json({
+            success: true,
+            photo: { id: photoId, name: filename, contentType, url: await signPhoto(albumId, photoId) }
+          }, 201);
+        } catch (error) {
+          return json({ error: error.message }, 500);
+        }
+      }
+
+      // POST /api/admin/albums/:id/uploads/abort { key, uploadId }
+      if (parts.length === 6 && parts[4] === 'uploads' && parts[5] === 'abort' && method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch (error) { return json({ error: 'Invalid JSON' }, 400); }
+        const key = typeof body?.key === 'string' ? body.key : '';
+        const uploadId = typeof body?.uploadId === 'string' ? body.uploadId : '';
+        if (!key.startsWith(`${ALBUM_KEY_PREFIX}${albumId}/`) || !uploadId) {
+          return json({ error: 'Missing key or uploadId' }, 400);
+        }
+        try {
+          await env.ALBUM_BUCKET.resumeMultipartUpload(key, uploadId).abort();
+          return json({ success: true });
+        } catch (error) {
+          return json({ error: error.message }, 500);
+        }
       }
 
       // DELETE /api/admin/albums/:id/photos/:photoId

@@ -46,6 +46,7 @@ Albums (photos and videos in `ALBUM_BUCKET`, metadata in D1; signed in)
 - `GET|HEAD /api/album-media?a=…&k=…&e=…&s=…` — signed media stream (`private, no-store`); supports byte ranges for video seeking
 - Admin: `GET|POST /api/admin/albums`, `PUT|DELETE /api/admin/albums/:id`
 - Admin: `PUT /api/admin/albums/:id/photos?name=…` (raw image or video body), `DELETE /api/admin/albums/:id/photos/:photoId`
+- Admin: `POST /api/admin/albums/:id/uploads` `{ name }`, `PUT /api/admin/albums/:id/uploads/part?key=…&uploadId=…&partNumber=…`, `POST /api/admin/albums/:id/uploads/complete` `{ key, uploadId, parts }`, `POST /api/admin/albums/:id/uploads/abort` `{ key, uploadId }` — chunked video upload
 - Admin: `POST /api/admin/albums/:id/cover` `{ photoId }`, `GET /api/admin/albums/:id/views`
 
 Album access is layered: the caller must be signed in, then a locked album needs its
@@ -59,7 +60,9 @@ Passwords are stored as PBKDF2-SHA256 (100k iterations, random 16-byte salt).
 Album object keys are `albums/<albumId>/<YYYY-MM-DD-Rabbi-Title>.jpg` (or `.mp4`) —
 the same filename convention as videos, kept inside the album prefix so an album can
 be listed and deleted as a unit. Accepted files are JPG, PNG, WebP and GIF up to 20 MB,
-and MP4, M4V, MOV, WebM and OGV up to 90 MB (Workers reject request bodies over 100 MB).
+and MP4, M4V, MOV, WebM and OGV up to 2 GB. Large videos go through the album upload
+routes (`uploads` → `uploads/part` × N → `uploads/complete`), which stream 25 MB parts
+past the Workers 100 MB request-body limit; small files use the single `photos` PUT.
 Only photos can be the album cover; videos are shown in the grid and played in the
 lightbox using `<video>` with range requests.
 
@@ -256,6 +259,14 @@ curl -X PUT "https://api.beisanytime.com/api/admin/albums/<album-id>/photos?name
 curl -X PUT "https://api.beisanytime.com/api/admin/albums/<album-id>/photos?name=2026-03-03-Rabbi-Hartman-Purim-Clip.mp4" \
   -H "Content-Type: video/mp4" -H "Authorization: Bearer <admin-token>" \
   --data-binary @clip.mp4
+
+# Bigger videos: start a chunked upload, send parts, then complete it
+curl -X POST "https://api.beisanytime.com/api/admin/albums/<album-id>/uploads" \
+  -H "Content-Type: application/json" -H "Authorization: Bearer <admin-token>" \
+  -d '{"name":"Purim-Clip.mp4"}'
+# -> { uploadId, r2Key } then PUT each 25 MB part to
+#    /api/admin/albums/<album-id>/uploads/part?key=<r2Key>&uploadId=<uploadId>&partNumber=<n>
+# and POST { key, uploadId, parts } to /api/admin/albums/<album-id>/uploads/complete
 curl "https://api.beisanytime.com/api/admin/albums/<album-id>/views" \
   -H "Authorization: Bearer <admin-token>"
 ```
