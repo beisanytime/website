@@ -69,24 +69,37 @@ const MAX_COMMENT_LENGTH = 2000;
 const MAX_DISPLAY_NAME_LENGTH = 80;
 
 // --- Albums ------------------------------------------------------------------
-// Album photos live in their own R2 bucket under albums/<albumId>/, keeping the
+// Album media live in their own R2 bucket under albums/<albumId>/, keeping the
 // video filename convention. Metadata, membership and view reports live in D1.
-// <img> tags cannot send Authorization, so photo URLs carry a short-lived HMAC.
+// <img>/<video> tags cannot send Authorization, so media URLs carry a short-lived HMAC.
 const ALBUM_KEY_PREFIX = 'albums/';
 const ALBUM_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 const ALBUM_MEDIA_TTL_MS = 60 * 60 * 1000;
 const ALBUM_UNLOCK_WINDOW_MS = 15 * 60 * 1000;
 const ALBUM_UNLOCK_MAX_FAILURES = 10;
 const ALBUM_PBKDF2_ITERATIONS = 100000;
-const ALBUM_MAX_PHOTO_BYTES = 20 * 1024 * 1024;
+const ALBUM_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+// Workers reject request bodies over 100 MB, so keep videos under that ceiling.
+const ALBUM_MAX_VIDEO_BYTES = 90 * 1024 * 1024;
 const ALBUM_ID_PATTERN = /^[a-z0-9-]{1,64}$/;
-const ALBUM_PHOTO_TYPES = {
+const ALBUM_MEDIA_TYPES = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   png: 'image/png',
   webp: 'image/webp',
-  gif: 'image/gif'
+  gif: 'image/gif',
+  mp4: 'video/mp4',
+  m4v: 'video/x-m4v',
+  mov: 'video/quicktime',
+  webm: 'video/webm',
+  ogv: 'video/ogg'
 };
+
+const albumIsVideo = (contentType) => String(contentType || '').startsWith('video/');
+const albumSizeLimit = (contentType) =>
+  albumIsVideo(contentType) ? ALBUM_MAX_VIDEO_BYTES : ALBUM_MAX_IMAGE_BYTES;
+const albumSizeLimitLabel = (contentType) =>
+  albumIsVideo(contentType) ? 'Videos must be 90 MB or smaller' : 'Photos must be 20 MB or smaller';
 
 // --- Google ID token verification -------------------------------------------
 
@@ -536,17 +549,36 @@ const albumMediaSigner = (secret, origin) => {
   };
 };
 
+// <video> seeks with byte ranges, so turn a Range header into an R2 range.
+const parseAlbumByteRange = (value, size) => {
+  const match = String(value || '').match(/^bytes=(\d*)-(\d*)$/);
+  if (!match || (match[1] === '' && match[2] === '')) return null;
+  let start;
+  let end;
+  if (match[1] === '') {
+    const suffix = Number(match[2]);
+    if (!Number.isFinite(suffix) || suffix <= 0) return null;
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(match[1]);
+    end = match[2] === '' ? size - 1 : Math.min(Number(match[2]), size - 1);
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size) return null;
+  return { start, end, length: end - start + 1 };
+};
+
 const sanitizeAlbumPhotoName = (value) => {
   const raw = String(value || '').split(/[\\/]/).pop().trim();
   const match = raw.match(/\.([A-Za-z0-9]+)$/);
   const ext = match ? match[1].toLowerCase() : '';
-  const contentType = ALBUM_PHOTO_TYPES[ext];
+  const contentType = ALBUM_MEDIA_TYPES[ext];
   if (!contentType) return null;
   const stem = raw.slice(0, raw.length - ext.length - 1)
     .replace(/[^A-Za-z0-9._-]+/g, '_')
     .replace(/_{2,}/g, '_')
     .replace(/^[._-]+|[._-]+$/g, '')
-    .slice(0, 80) || 'photo';
+    .slice(0, 80) || 'media';
   return { stem, ext, contentType, filename: `${stem}.${ext}` };
 };
 
@@ -1131,15 +1163,40 @@ export default {
           'SELECT r2_key, content_type FROM album_photos WHERE id = ? AND album_id = ?'
         ).bind(photoId, albumId).first();
         if (!photo) return new Response("Not found", { status: 404, headers: corsHeaders });
-        const object = await env.ALBUM_BUCKET.get(photo.r2_key);
+
+        const rangeHeader = method === 'GET' ? request.headers.get('Range') : null;
+        let meta = null;
+        let range = null;
+        if (rangeHeader) {
+          meta = await env.ALBUM_BUCKET.head(photo.r2_key);
+          if (!meta) return new Response("Not found", { status: 404, headers: corsHeaders });
+          range = parseAlbumByteRange(rangeHeader, Number(meta.size));
+          if (!range) {
+            return new Response("Range not satisfiable", {
+              status: 416,
+              headers: { ...corsHeaders, 'Content-Range': `bytes */${Number(meta.size)}` }
+            });
+          }
+        }
+
+        const object = await env.ALBUM_BUCKET.get(
+          photo.r2_key,
+          range ? { range: { offset: range.start, length: range.length } } : undefined
+        );
         if (!object) return new Response("Not found", { status: 404, headers: corsHeaders });
+        const totalSize = meta ? Number(meta.size) : Number(object.size);
         const headers = new Headers(corsHeaders);
         headers.set("Content-Type", photo.content_type || "image/jpeg");
-        headers.set("Content-Length", String(object.size));
+        headers.set("Content-Length", String(range ? range.length : totalSize));
         headers.set("ETag", object.httpEtag);
+        headers.set("Accept-Ranges", "bytes");
+        if (range) headers.set("Content-Range", `bytes ${range.start}-${range.end}/${totalSize}`);
         headers.set("Cache-Control", "private, no-store");
         headers.set("Content-Disposition", "inline");
-        return new Response(method === "HEAD" ? null : object.body, { headers });
+        return new Response(method === "HEAD" ? null : object.body, {
+          status: range ? 206 : 200,
+          headers
+        });
       } catch (error) {
         console.error('Unable to serve album photo:', error);
         return new Response("Unable to read photo", { status: 502, headers: corsHeaders });
@@ -1219,6 +1276,7 @@ export default {
           photos.push({
             id: photo.id,
             name: photo.filename,
+            contentType: photo.content_type || '',
             url: await signPhoto(albumId, photo.id),
             createdAt: photo.created_at
           });
@@ -1399,9 +1457,10 @@ export default {
           const coverPhotoId = body.coverPhotoId ? String(body.coverPhotoId) : null;
           if (coverPhotoId) {
             const photo = await env.DB.prepare(
-              'SELECT id FROM album_photos WHERE id = ? AND album_id = ?'
+              'SELECT id, content_type FROM album_photos WHERE id = ? AND album_id = ?'
             ).bind(coverPhotoId, albumId).first();
-            if (!photo) return json({ error: 'That photo is not in this album' }, 400);
+            if (!photo) return json({ error: 'That item is not in this album' }, 400);
+            if (albumIsVideo(photo.content_type)) return json({ error: 'Choose a photo to use as the cover' }, 400);
           }
           fields.push('cover_photo_id = ?');
           params.push(coverPhotoId);
@@ -1436,30 +1495,42 @@ export default {
         try { body = await request.json(); } catch (error) { return json({ error: 'Invalid JSON' }, 400); }
         const photoId = body && body.photoId ? String(body.photoId) : '';
         const photo = await env.DB.prepare(
-          'SELECT id FROM album_photos WHERE id = ? AND album_id = ?'
+          'SELECT id, content_type FROM album_photos WHERE id = ? AND album_id = ?'
         ).bind(photoId, albumId).first();
-        if (!photo) return json({ error: 'Photo not found in this album' }, 404);
+        if (!photo) return json({ error: 'Item not found in this album' }, 404);
+        if (albumIsVideo(photo.content_type)) return json({ error: 'Choose a photo to use as the cover' }, 400);
         await env.DB.prepare('UPDATE albums SET cover_photo_id = ?, updated_at = ? WHERE id = ?')
           .bind(photoId, new Date().toISOString(), albumId).run();
         return json({ success: true });
       }
 
-      // PUT /api/admin/albums/:id/photos?name=<file name> — raw image body.
+      // PUT /api/admin/albums/:id/photos?name=<file name> — raw image or video body.
       if (parts.length === 5 && parts[4] === 'photos' && method === 'PUT') {
         const album = await getAlbumRow(env, albumId);
         if (!album) return json({ error: 'Album not found' }, 404);
 
         const parsed = sanitizeAlbumPhotoName(url.searchParams.get('name'));
-        if (!parsed) return json({ error: 'Upload a JPG, PNG, WebP or GIF image' }, 415);
+        if (!parsed) {
+          return json({ error: 'Upload a JPG, PNG, WebP, GIF, MP4, M4V, MOV, WebM or OGV file' }, 415);
+        }
 
+        const maxBytes = albumSizeLimit(parsed.contentType);
+        const tooLarge = albumSizeLimitLabel(parsed.contentType);
         const contentLength = Number(request.headers.get('Content-Length') || 0);
-        if (contentLength > ALBUM_MAX_PHOTO_BYTES) {
-          return json({ error: 'Photos must be 20 MB or smaller' }, 413);
+        if (contentLength > maxBytes) {
+          return json({ error: tooLarge }, 413);
         }
         let declaredType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
-        // Some browsers and cameras report image/jpg for a .jpg file.
+        // Some browsers and cameras report image/jpg for a .jpg file, and video
+        // containers are often reported with a neighbouring MIME type.
         if (declaredType === 'image/jpg') declaredType = 'image/jpeg';
-        if (declaredType && declaredType !== parsed.contentType && declaredType !== 'application/octet-stream') {
+        const declaredFamily = declaredType.split('/')[0];
+        const parsedFamily = parsed.contentType.split('/')[0];
+        const typeMatches = !declaredType
+          || declaredType === 'application/octet-stream'
+          || declaredType === parsed.contentType
+          || declaredFamily === parsedFamily;
+        if (!typeMatches) {
           return json({ error: 'The file type does not match the file extension' }, 415);
         }
 
@@ -1476,9 +1547,9 @@ export default {
         const object = await env.ALBUM_BUCKET.put(key, request.body, {
           httpMetadata: { contentType: parsed.contentType }
         });
-        if (Number(object.size) > ALBUM_MAX_PHOTO_BYTES) {
+        if (Number(object.size) > maxBytes) {
           await env.ALBUM_BUCKET.delete(key);
-          return json({ error: 'Photos must be 20 MB or smaller' }, 413);
+          return json({ error: tooLarge }, 413);
         }
 
         const photoId = crypto.randomUUID();
@@ -1500,14 +1571,20 @@ export default {
           new Date().toISOString()
         ).run();
 
-        if (!album.cover_photo_id) {
+        // A video cannot be the album cover, so only the first photo becomes one.
+        if (!album.cover_photo_id && !albumIsVideo(parsed.contentType)) {
           await env.DB.prepare('UPDATE albums SET cover_photo_id = ?, updated_at = ? WHERE id = ?')
             .bind(photoId, new Date().toISOString(), albumId).run();
         }
 
         return json({
           success: true,
-          photo: { id: photoId, name: filename, url: await signPhoto(albumId, photoId) }
+          photo: {
+            id: photoId,
+            name: filename,
+            contentType: parsed.contentType,
+            url: await signPhoto(albumId, photoId)
+          }
         }, 201);
       }
 

@@ -872,20 +872,37 @@ document.addEventListener('DOMContentLoaded', () => {
         overlay.className = 'album-lightbox';
         overlay.innerHTML = `
             <button class="album-lightbox-close" aria-label="Close">&times;</button>
-            <button class="album-lightbox-nav prev" aria-label="Previous photo"><i class="fas fa-chevron-left"></i></button>
-            <figure><img src="" alt=""><figcaption></figcaption></figure>
-            <button class="album-lightbox-nav next" aria-label="Next photo"><i class="fas fa-chevron-right"></i></button>`;
+            <button class="album-lightbox-nav prev" aria-label="Previous item"><i class="fas fa-chevron-left"></i></button>
+            <figure><img src="" alt=""><video controls playsinline preload="metadata"></video><figcaption></figcaption></figure>
+            <button class="album-lightbox-nav next" aria-label="Next item"><i class="fas fa-chevron-right"></i></button>`;
 
         const image = overlay.querySelector('img');
+        const video = overlay.querySelector('video');
         const caption = overlay.querySelector('figcaption');
         const navs = overlay.querySelectorAll('.album-lightbox-nav');
         const show = () => {
             const photo = photos[index];
-            image.src = photo.url;
-            image.alt = photo.name || '';
-            caption.textContent = photos.length > 1 ? `${index + 1} / ${photos.length}` : '';
+            const isVideo = String(photo.contentType || '').startsWith('video/');
+            if (isVideo) {
+                image.removeAttribute('src');
+                image.style.display = 'none';
+                video.style.display = '';
+                video.src = photo.url;
+            } else {
+                video.pause();
+                video.removeAttribute('src');
+                video.load();
+                video.style.display = 'none';
+                image.style.display = '';
+                image.src = photo.url;
+                image.alt = photo.name || '';
+            }
+            caption.textContent = photos.length > 1
+                ? `${index + 1} / ${photos.length}${isVideo ? ' · video' : ''}`
+                : (isVideo ? 'Video' : '');
         };
         const close = () => {
+            video.pause();
             document.removeEventListener('keydown', onKey);
             overlay.remove();
         };
@@ -1030,7 +1047,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     </div>
                     <div class="album-card-body">
                         <h3>${escapeHtml(album.title)}</h3>
-                        <span>${album.photoCount} photo${album.photoCount === 1 ? '' : 's'}</span>
+                        <span>${album.photoCount} item${album.photoCount === 1 ? '' : 's'}</span>
                     </div>
                 </a>`).join('');
         },
@@ -1067,15 +1084,20 @@ document.addEventListener('DOMContentLoaded', () => {
                         <button class="btn btn-secondary btn-sm" onclick="loadPage('albums')"><i class="fas fa-arrow-left"></i> Albums</button>
                         <h1>${escapeHtml(album.title)}</h1>
                         ${album.description ? `<p>${escapeHtml(album.description)}</p>` : ''}
-                        <span class="album-count">${photos.length} photo${photos.length === 1 ? '' : 's'}</span>
+                        <span class="album-count">${photos.length} item${photos.length === 1 ? '' : 's'}</span>
                     </div>
                 </div>
                 ${photos.length
-                    ? `<div class="album-photo-grid" id="albumPhotoGrid">${photos.map((photo, index) => `
-                        <button class="album-photo" data-photo-index="${index}" aria-label="Open photo ${index + 1}">
-                            <img src="${escapeAttr(photo.url)}" alt="${escapeAttr(photo.name || '')}" loading="lazy">
-                        </button>`).join('')}</div>`
-                    : `<div class="empty-state"><div class="empty-icon"><i class="fas fa-images"></i></div><h3>No photos yet</h3><p style="color:var(--text-muted);">This album is still empty.</p></div>`}`;
+                    ? `<div class="album-photo-grid" id="albumPhotoGrid">${photos.map((photo, index) => {
+                        const isVideo = String(photo.contentType || '').startsWith('video/');
+                        return `
+                        <button class="album-photo${isVideo ? ' is-video' : ''}" data-photo-index="${index}" aria-label="Open ${isVideo ? 'video' : 'photo'} ${index + 1}">
+                            ${isVideo
+                                ? `<video src="${escapeAttr(photo.url)}" muted playsinline preload="metadata"></video><span class="album-play-badge"><i class="fas fa-play"></i></span>`
+                                : `<img src="${escapeAttr(photo.url)}" alt="${escapeAttr(photo.name || '')}" loading="lazy">`}
+                        </button>`;
+                    }).join('')}</div>`
+                    : `<div class="empty-state"><div class="empty-icon"><i class="fas fa-images"></i></div><h3>No photos or videos yet</h3><p style="color:var(--text-muted);">This album is still empty.</p></div>`}`;
 
             const grid = document.getElementById('albumPhotoGrid');
             if (grid) {
@@ -1094,7 +1116,7 @@ document.addEventListener('DOMContentLoaded', () => {
             contentArea.innerHTML = `
                 <div class="admin-hero">
                     <div>
-                        <h1>Photo Albums</h1>
+                        <h1>Photo &amp; Video Albums</h1>
                         <p>Private albums for the Beis. Only signed-in members can open them.</p>
                     </div>
                     <div class="admin-hero-actions">
@@ -1106,7 +1128,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     <div class="admin-panel-head">
                         <div>
                             <h2>New album</h2>
-                            <p class="admin-panel-sub">Create it, then add photos.</p>
+                            <p class="admin-panel-sub">Create it, then add photos or videos.</p>
                         </div>
                     </div>
                     <form id="albumCreateForm" class="album-create-form">
@@ -1171,7 +1193,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     <div class="admin-row-main">
                         <div class="admin-row-title">${escapeHtml(album.title)}</div>
                         <div class="admin-row-meta">
-                            <span>${album.photoCount} photo${album.photoCount === 1 ? '' : 's'}</span>
+                            <span>${album.photoCount} item${album.photoCount === 1 ? '' : 's'}</span>
                             <span>${album.viewerCount} viewer${album.viewerCount === 1 ? '' : 's'}</span>
                             ${album.locked ? '<span class="admin-badge"><i class="fas fa-lock"></i> Password</span>' : '<span class="admin-badge">Members only</span>'}
                         </div>
@@ -1187,7 +1209,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             list.querySelectorAll('[data-delete-album]').forEach(button => {
                 button.onclick = async () => {
-                    if (!confirm('Delete this album and all of its photos?')) return;
+                    if (!confirm('Delete this album and all of its photos and videos?')) return;
                     const deleted = await adminRequest(`/api/admin/albums/${encodeURIComponent(button.dataset.deleteAlbum)}`, { method: 'DELETE' });
                     if (!deleted.ok) {
                         return showToast((deleted.data && deleted.data.error) || 'Unable to delete album', 'error');
@@ -1231,7 +1253,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 <div class="admin-hero">
                     <div>
                         <h1>${escapeHtml(album.title)}</h1>
-                        <p>${photos.length} photo${photos.length === 1 ? '' : 's'} · ${viewers.length} viewer${viewers.length === 1 ? '' : 's'}</p>
+                        <p>${photos.length} item${photos.length === 1 ? '' : 's'} · ${viewers.length} viewer${viewers.length === 1 ? '' : 's'}</p>
                     </div>
                     <div class="admin-hero-actions">
                         <button class="btn btn-secondary" id="manageBack"><i class="fas fa-arrow-left"></i> Albums</button>
@@ -1267,12 +1289,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     <section class="admin-panel">
                         <div class="admin-panel-head">
                             <div>
-                                <h2>Add photos</h2>
-                                <p class="admin-panel-sub">JPG, PNG, WebP or GIF up to 20 MB each.</p>
+                                <h2>Add photos &amp; videos</h2>
+                                <p class="admin-panel-sub">JPG, PNG, WebP or GIF up to 20 MB; MP4, M4V, MOV, WebM or OGV up to 90 MB.</p>
                             </div>
                         </div>
                         <div class="album-upload-form">
-                            <input type="file" id="albumPhotoInput" accept="image/jpeg,image/png,image/webp,image/gif" multiple>
+                            <input type="file" id="albumPhotoInput" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/quicktime,video/webm,video/x-m4v,video/ogg" multiple>
                             <button class="btn btn-primary" id="albumUploadBtn"><i class="fas fa-cloud-arrow-up"></i> Upload</button>
                             <p id="albumUploadStatus" class="admin-panel-sub" role="status"></p>
                         </div>
@@ -1282,20 +1304,25 @@ document.addEventListener('DOMContentLoaded', () => {
                 <section class="admin-panel">
                     <div class="admin-panel-head">
                         <div>
-                            <h2>Photos</h2>
-                            <p class="admin-panel-sub">Pick the photo used as the album cover.</p>
+                            <h2>Photos &amp; videos</h2>
+                            <p class="admin-panel-sub">Pick a photo to use as the album cover.</p>
                         </div>
                     </div>
                     <div class="album-manage-grid" id="albumManageGrid">
-                        ${photos.length ? photos.map(photo => `
+                        ${photos.length ? photos.map(photo => {
+                            const isVideo = String(photo.contentType || '').startsWith('video/');
+                            return `
                             <div class="album-manage-item">
                                 ${photo.id === coverPhotoId ? '<span class="album-cover-tag"><i class="fas fa-star"></i> Cover</span>' : ''}
-                                <img src="${escapeAttr(photo.url)}" alt="${escapeAttr(photo.name || '')}" loading="lazy">
+                                ${isVideo
+                                    ? `<video src="${escapeAttr(photo.url)}" muted playsinline preload="metadata"></video>`
+                                    : `<img src="${escapeAttr(photo.url)}" alt="${escapeAttr(photo.name || '')}" loading="lazy">`}
                                 <div class="album-manage-actions">
-                                    <button class="btn btn-secondary btn-sm" data-cover-photo="${escapeAttr(photo.id)}"><i class="fas fa-star"></i> Cover</button>
-                                    <button class="btn btn-secondary btn-sm" data-delete-photo="${escapeAttr(photo.id)}" aria-label="Delete photo"><i class="fas fa-trash"></i></button>
+                                    ${isVideo ? '' : `<button class="btn btn-secondary btn-sm" data-cover-photo="${escapeAttr(photo.id)}"><i class="fas fa-star"></i> Cover</button>`}
+                                    <button class="btn btn-secondary btn-sm" data-delete-photo="${escapeAttr(photo.id)}" aria-label="Delete ${isVideo ? 'video' : 'photo'}"><i class="fas fa-trash"></i></button>
                                 </div>
-                            </div>`).join('') : `<div class="admin-empty"><i class="fas fa-images"></i> No photos uploaded yet.</div>`}
+                            </div>`;
+                        }).join('') : `<div class="admin-empty"><i class="fas fa-images"></i> No photos or videos uploaded yet.</div>`}
                     </div>
                 </section>
 
@@ -1357,13 +1384,20 @@ document.addEventListener('DOMContentLoaded', () => {
                 const input = document.getElementById('albumPhotoInput');
                 const status = document.getElementById('albumUploadStatus');
                 const files = Array.from(input.files || []);
-                if (!files.length) return showToast('Choose photos first', 'error');
+                if (!files.length) return showToast('Choose photos or videos first', 'error');
 
                 const button = document.getElementById('albumUploadBtn');
                 button.disabled = true;
                 let uploaded = 0;
-                for (const file of files) {
-                    status.textContent = `Uploading ${uploaded + 1}/${files.length}: ${file.name}`;
+                for (let i = 0; i < files.length; i += 1) {
+                    const file = files[i];
+                    const isVideo = /\.(mp4|m4v|mov|webm|ogv)$/i.test(file.name);
+                    const maxBytes = (isVideo ? 90 : 20) * 1024 * 1024;
+                    if (file.size > maxBytes) {
+                        showToast(`${file.name} is larger than ${isVideo ? '90 MB' : '20 MB'}`, 'error');
+                        continue;
+                    }
+                    status.textContent = `Uploading ${i + 1}/${files.length}: ${file.name}`;
                     const result = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/photos?name=${encodeURIComponent(file.name)}`, {
                         method: 'PUT',
                         headers: { 'Content-Type': file.type || 'application/octet-stream' },
@@ -1378,10 +1412,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 button.disabled = false;
                 input.value = '';
                 if (uploaded) {
-                    showToast(`Uploaded ${uploaded} photo${uploaded === 1 ? '' : 's'}`);
+                    showToast(`Uploaded ${uploaded} item${uploaded === 1 ? '' : 's'}`);
                     loadPage('manage_album', { id }, true);
                 } else {
-                    status.textContent = 'No photos were uploaded.';
+                    status.textContent = 'Nothing was uploaded.';
                 }
             };
 
@@ -1402,12 +1436,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
             document.querySelectorAll('[data-delete-photo]').forEach(button => {
                 button.onclick = async () => {
-                    if (!confirm('Delete this photo?')) return;
+                    if (!confirm('Delete this item?')) return;
                     const result = await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/photos/${encodeURIComponent(button.dataset.deletePhoto)}`, { method: 'DELETE' });
                     if (!result.ok) {
-                        return showToast((result.data && result.data.error) || 'Unable to delete the photo', 'error');
+                        return showToast((result.data && result.data.error) || 'Unable to delete the item', 'error');
                     }
-                    showToast('Photo deleted');
+                    showToast('Item deleted');
                     loadPage('manage_album', { id }, true);
                 };
             });

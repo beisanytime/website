@@ -39,26 +39,29 @@ Social
 Community feed (D1)
 - `GET /api/posts`, `POST /api/posts` `{ content }` (admin), `DELETE /api/posts/:id` (admin)
 
-Albums (photos in `ALBUM_BUCKET`, metadata in D1; signed in)
+Albums (photos and videos in `ALBUM_BUCKET`, metadata in D1; signed in)
 - `GET /api/albums` — album shelf (locked albums hide their cover)
-- `GET /api/albums/:id` — photos with short-lived signed URLs; records the viewer
+- `GET /api/albums/:id` — photos and videos with short-lived signed URLs; records the viewer
 - `POST /api/albums/:id/unlock` `{ password }` — returns an `albumToken` for locked albums
-- `GET|HEAD /api/album-media?a=…&k=…&e=…&s=…` — signed photo stream (`private, no-store`)
+- `GET|HEAD /api/album-media?a=…&k=…&e=…&s=…` — signed media stream (`private, no-store`); supports byte ranges for video seeking
 - Admin: `GET|POST /api/admin/albums`, `PUT|DELETE /api/admin/albums/:id`
-- Admin: `PUT /api/admin/albums/:id/photos?name=…` (raw image body), `DELETE /api/admin/albums/:id/photos/:photoId`
+- Admin: `PUT /api/admin/albums/:id/photos?name=…` (raw image or video body), `DELETE /api/admin/albums/:id/photos/:photoId`
 - Admin: `POST /api/admin/albums/:id/cover` `{ photoId }`, `GET /api/admin/albums/:id/views`
 
 Album access is layered: the caller must be signed in, then a locked album needs its
 password. Admins skip the password. Unlock tokens are HMAC-signed, bound to the album,
 the caller's email and the album's `password_version` (bumped whenever the password
 changes, which invalidates outstanding unlocks), and last 12 hours. Ten wrong
-passwords per album/account in 15 minutes returns HTTP 429. Photo URLs are signed for
-one hour because `<img>` cannot send an `Authorization` header. Passwords are stored
-as PBKDF2-SHA256 (100k iterations, random 16-byte salt).
+passwords per album/account in 15 minutes returns HTTP 429. Media URLs are signed for
+one hour because `<img>` and `<video>` cannot send an `Authorization` header.
+Passwords are stored as PBKDF2-SHA256 (100k iterations, random 16-byte salt).
 
-Album object keys are `albums/<albumId>/<YYYY-MM-DD-Rabbi-Title>.jpg` — the same
-filename convention as videos, kept inside the album prefix so an album can be listed
-and deleted as a unit.
+Album object keys are `albums/<albumId>/<YYYY-MM-DD-Rabbi-Title>.jpg` (or `.mp4`) —
+the same filename convention as videos, kept inside the album prefix so an album can
+be listed and deleted as a unit. Accepted files are JPG, PNG, WebP and GIF up to 20 MB,
+and MP4, M4V, MOV, WebM and OGV up to 90 MB (Workers reject request bodies over 100 MB).
+Only photos can be the album cover; videos are shown in the grid and played in the
+lightbox using `<video>` with range requests.
 
 Everything else is proxied to the legacy worker at `beis-anytime-api` (with credentials
 and identity headers stripped).
@@ -90,7 +93,7 @@ Shiur edits are overrides stored in the D1 `shiur_metadata` table and merged int
 | Binding | Type | Used for |
 | --- | --- | --- |
 | `NEW_VIDEO_BUCKET` | R2 | library videos and thumbnails |
-| `ALBUM_BUCKET` | R2 | album photos, under `albums/<albumId>/` |
+| `ALBUM_BUCKET` | R2 | album photos and videos, under `albums/<albumId>/` |
 | `DB` | D1 | community posts, admin team, sessions, shiur metadata, albums |
 | `VIEWS_KV` | KV | view counts |
 | `LIKES_KV` | KV | likes per shiur |
@@ -192,7 +195,7 @@ tables on first use, so an existing deployment does not need a migration step.
 - `ALLOWED_ORIGINS` — comma-separated origins; unset keeps `*`
 - `R2_PUBLIC_URL` — public R2 domain (default `https://r2.beisanytime.com`)
 - `ADMIN_API_KEY` (optional secret) — alternative to a Google identity for social admin actions
-- `ALBUM_TOKEN_SECRET` (required for albums) — signs unlock tokens and photo URLs; use a long random value
+- `ALBUM_TOKEN_SECRET` (required for albums) — signs unlock tokens and media URLs; use a long random value
 
 ## Deploy
 
@@ -250,6 +253,9 @@ curl -X POST "https://api.beisanytime.com/api/admin/albums" \
 curl -X PUT "https://api.beisanytime.com/api/admin/albums/<album-id>/photos?name=2026-03-03-Rabbi-Hartman-Purim-01.jpg" \
   -H "Content-Type: image/jpeg" -H "Authorization: Bearer <admin-token>" \
   --data-binary @photo.jpg
+curl -X PUT "https://api.beisanytime.com/api/admin/albums/<album-id>/photos?name=2026-03-03-Rabbi-Hartman-Purim-Clip.mp4" \
+  -H "Content-Type: video/mp4" -H "Authorization: Bearer <admin-token>" \
+  --data-binary @clip.mp4
 curl "https://api.beisanytime.com/api/admin/albums/<album-id>/views" \
   -H "Authorization: Bearer <admin-token>"
 ```

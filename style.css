@@ -493,9 +493,12 @@ label { display: block; margin-bottom: 6px; color: var(--text-muted); font-size:
 .album-count { color: var(--text-muted); font-size: .85rem; }
 .album-loading { display: flex; align-items: center; justify-content: center; min-height: 240px; color: var(--text-muted); font-size: 1.4rem; }
 .album-photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 8px; }
-.album-photo { aspect-ratio: 1; padding: 0; overflow: hidden; background: var(--bg-surface-hover); border: 0; border-radius: var(--radius-sm); cursor: zoom-in; }
-.album-photo img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .25s ease; }
-.album-photo:hover img { transform: scale(1.04); }
+.album-photo { position: relative; aspect-ratio: 1; padding: 0; overflow: hidden; background: var(--bg-surface-hover); border: 0; border-radius: var(--radius-sm); cursor: zoom-in; }
+.album-photo img, .album-photo video { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .25s ease; }
+.album-photo video { background: #000; }
+.album-photo:hover img, .album-photo:hover video { transform: scale(1.04); }
+.album-play-badge { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #fff; pointer-events: none; }
+.album-play-badge i { display: flex; align-items: center; justify-content: center; width: 38px; height: 38px; padding-left: 3px; border-radius: 50%; background: rgba(7, 16, 26, .62); box-shadow: 0 1px 8px rgba(0, 0, 0, .45); }
 .album-lock-card { max-width: 420px; margin: 48px auto; padding: 34px 28px; text-align: center; background: var(--bg-surface-solid); border: 1px solid var(--border-light); border-radius: var(--radius-lg); box-shadow: var(--shadow-md); }
 .album-lock-icon { display: inline-flex; align-items: center; justify-content: center; width: 56px; height: 56px; margin-bottom: 14px; border-radius: 50%; background: rgba(59, 130, 246, .12); color: var(--color-accent); font-size: 1.35rem; }
 .album-lock-card p { color: var(--text-muted); }
@@ -505,7 +508,8 @@ label { display: block; margin-bottom: 6px; color: var(--text-muted); font-size:
 .album-unlock-error { min-height: 1.2em; margin-top: 10px; color: var(--color-danger); font-size: .85rem; }
 .album-lightbox { position: fixed; inset: 0; z-index: 6000; display: flex; align-items: center; justify-content: center; padding: 28px; background: rgba(4, 9, 15, .94); }
 .album-lightbox figure { max-width: min(1200px, 92vw); max-height: 90vh; margin: 0; text-align: center; }
-.album-lightbox img { max-width: 100%; max-height: 82vh; object-fit: contain; border-radius: 6px; }
+.album-lightbox img, .album-lightbox video { max-width: 100%; max-height: 82vh; object-fit: contain; border-radius: 6px; }
+.album-lightbox video { background: #000; }
 .album-lightbox figcaption { margin-top: 10px; color: rgba(255, 255, 255, .7); font-size: .85rem; }
 .album-lightbox-close { position: absolute; top: 16px; right: 20px; border: 0; background: transparent; color: #fff; font-size: 2rem; line-height: 1; cursor: pointer; }
 .album-lightbox-nav { position: absolute; top: 50%; display: flex; align-items: center; justify-content: center; width: 48px; height: 48px; transform: translateY(-50%); border: 1px solid rgba(255, 255, 255, .25); border-radius: 50%; background: rgba(255, 255, 255, .08); color: #fff; cursor: pointer; }
@@ -519,7 +523,7 @@ label { display: block; margin-bottom: 6px; color: var(--text-muted); font-size:
 .album-upload-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 18px; }
 .album-manage-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; padding: 18px; }
 .album-manage-item { position: relative; overflow: hidden; background: var(--bg-surface-solid); border: 1px solid var(--border-light); border-radius: var(--radius-md); }
-.album-manage-item img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
+.album-manage-item img, .album-manage-item video { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; background: #000; }
 .album-manage-actions { display: flex; gap: 6px; padding: 8px; }
 .album-cover-tag { position: absolute; top: 8px; left: 8px; display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; background: rgba(7, 16, 26, .72); color: #fff; font-size: .68rem; font-weight: 600; }
 .album-thumb-placeholder { display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 1.1rem; }
