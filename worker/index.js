@@ -74,11 +74,13 @@ const MAX_DISPLAY_NAME_LENGTH = 80;
 // <img>/<video> tags cannot send Authorization, so media URLs carry a short-lived HMAC.
 const ALBUM_KEY_PREFIX = 'albums/';
 const ALBUM_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
-const ALBUM_MEDIA_TTL_MS = 60 * 60 * 1000;
+const ALBUM_MEDIA_TTL_MS = 12 * 60 * 60 * 1000;
 const ALBUM_UNLOCK_WINDOW_MS = 15 * 60 * 1000;
 const ALBUM_UNLOCK_MAX_FAILURES = 10;
 const ALBUM_PBKDF2_ITERATIONS = 100000;
 const ALBUM_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const ALBUM_THUMB_MAX_BYTES = 1024 * 1024;
+const ALBUM_THUMB_PREFIX = 'thumbs/';
 // Videos over the Workers request-body limit go through the chunked upload routes,
 // so the cap is a sane storage limit rather than a single-request limit.
 const ALBUM_MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
@@ -411,6 +413,7 @@ const ensureAlbumSchema = (env) => {
           id TEXT PRIMARY KEY,
           album_id TEXT NOT NULL,
           r2_key TEXT NOT NULL,
+          thumb_key TEXT,
           filename TEXT NOT NULL,
           content_type TEXT NOT NULL DEFAULT 'image/jpeg',
           size INTEGER NOT NULL DEFAULT 0,
@@ -438,7 +441,7 @@ const ensureAlbumSchema = (env) => {
         )`)
       ]);
 
-      // Databases created before banners existed need the column added in place.
+      // Databases created before banners or thumbnails existed need the columns added in place.
       try {
         const columns = await env.DB.prepare('PRAGMA table_info(albums)').all();
         const hasBanner = (columns.results || []).some(column => column.name === 'banner_photo_id');
@@ -447,6 +450,15 @@ const ensureAlbumSchema = (env) => {
         }
       } catch (error) {
         console.error('Unable to add albums.banner_photo_id:', error);
+      }
+      try {
+        const columns = await env.DB.prepare('PRAGMA table_info(album_photos)').all();
+        const hasThumb = (columns.results || []).some(column => column.name === 'thumb_key');
+        if (!hasThumb) {
+          await env.DB.prepare('ALTER TABLE album_photos ADD COLUMN thumb_key TEXT').run();
+        }
+      } catch (error) {
+        console.error('Unable to add album_photos.thumb_key:', error);
       }
     })().catch(error => {
       albumSchemaReady = null;
@@ -553,12 +565,14 @@ const readAlbumToken = async (secret, token, albumId, email) => {
   return claims;
 };
 
-// One expiry for the whole response, one signature per photo.
+// One expiry for the whole response, one signature per photo. `variant` selects a
+// rendition ('' for the original, 'thumb' for the small preview stored at upload).
 const albumMediaSigner = (secret, origin) => {
   const expiresAt = Date.now() + ALBUM_MEDIA_TTL_MS;
-  return async (albumId, photoId) => {
-    const signature = await hmacBase64Url(secret, `album-media:${albumId}:${photoId}:${expiresAt}`);
-    return `${origin}/api/album-media?a=${encodeURIComponent(albumId)}&k=${encodeURIComponent(photoId)}&e=${expiresAt}&s=${signature}`;
+  return async (albumId, photoId, variant = '') => {
+    const signature = await hmacBase64Url(secret, `album-media:${albumId}:${photoId}:${variant}:${expiresAt}`);
+    const variantParam = variant ? `&v=${encodeURIComponent(variant)}` : '';
+    return `${origin}/api/album-media?a=${encodeURIComponent(albumId)}&k=${encodeURIComponent(photoId)}&e=${expiresAt}&s=${signature}${variantParam}`;
   };
 };
 
@@ -1195,7 +1209,7 @@ export default {
 
     // --- Route: GET|HEAD /api/album-media ---
     // <img> tags cannot send an Authorization header, so album detail hands out
-    // short-lived signed URLs. The signature binds the album, photo and expiry.
+    // signed URLs. The signature binds the album, photo, rendition and expiry.
     if (path === "/api/album-media" && (method === "GET" || method === "HEAD")) {
       const secret = getAlbumSecret(env);
       if (!env.DB || !env.ALBUM_BUCKET || !secret) {
@@ -1205,25 +1219,31 @@ export default {
       const photoId = url.searchParams.get("k") || '';
       const expiresAt = Number(url.searchParams.get("e"));
       const signature = url.searchParams.get("s") || '';
-      if (!ALBUM_ID_PATTERN.test(albumId) || !photoId || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+      const variant = url.searchParams.get("v") || '';
+      if (!ALBUM_ID_PATTERN.test(albumId) || !photoId || !Number.isFinite(expiresAt) || expiresAt <= Date.now()
+        || (variant !== '' && variant !== 'thumb')) {
         return new Response("Link expired", { status: 403, headers: corsHeaders });
       }
-      const expected = await hmacBase64Url(secret, `album-media:${albumId}:${photoId}:${expiresAt}`);
+      const expected = await hmacBase64Url(secret, `album-media:${albumId}:${photoId}:${variant}:${expiresAt}`);
       if (!timingSafeEqual(signature, expected)) {
         return new Response("Invalid link", { status: 403, headers: corsHeaders });
       }
       try {
         await ensureAlbumSchema(env);
         const photo = await env.DB.prepare(
-          'SELECT r2_key, content_type FROM album_photos WHERE id = ? AND album_id = ?'
+          'SELECT r2_key, thumb_key, content_type FROM album_photos WHERE id = ? AND album_id = ?'
         ).bind(photoId, albumId).first();
         if (!photo) return new Response("Not found", { status: 404, headers: corsHeaders });
+
+        const useThumb = variant === 'thumb' && !!photo.thumb_key;
+        const objectKey = useThumb ? photo.thumb_key : photo.r2_key;
+        const contentType = useThumb ? 'image/jpeg' : (photo.content_type || 'image/jpeg');
 
         const rangeHeader = method === 'GET' ? request.headers.get('Range') : null;
         let meta = null;
         let range = null;
         if (rangeHeader) {
-          meta = await env.ALBUM_BUCKET.head(photo.r2_key);
+          meta = await env.ALBUM_BUCKET.head(objectKey);
           if (!meta) return new Response("Not found", { status: 404, headers: corsHeaders });
           range = parseAlbumByteRange(rangeHeader, Number(meta.size));
           if (!range) {
@@ -1235,18 +1255,24 @@ export default {
         }
 
         const object = await env.ALBUM_BUCKET.get(
-          photo.r2_key,
+          objectKey,
           range ? { range: { offset: range.start, length: range.length } } : undefined
         );
         if (!object) return new Response("Not found", { status: 404, headers: corsHeaders });
         const totalSize = meta ? Number(meta.size) : Number(object.size);
         const headers = new Headers(corsHeaders);
-        headers.set("Content-Type", photo.content_type || "image/jpeg");
+        headers.set("Content-Type", contentType);
         headers.set("Content-Length", String(range ? range.length : totalSize));
         headers.set("ETag", object.httpEtag);
         headers.set("Accept-Ranges", "bytes");
         if (range) headers.set("Content-Range", `bytes ${range.start}-${range.end}/${totalSize}`);
-        headers.set("Cache-Control", "private, no-store");
+        // The URL is immutable for its signed lifetime, so the browser may reuse the
+        // bytes (the grid preview and the lightbox share one URL instead of downloading twice).
+        const maxAge = Math.max(60, Math.min(
+          Math.floor((expiresAt - Date.now()) / 1000),
+          Math.floor(ALBUM_MEDIA_TTL_MS / 1000)
+        ));
+        headers.set("Cache-Control", `private, max-age=${maxAge}`);
         headers.set("Content-Disposition", "inline");
         return new Response(method === "HEAD" ? null : object.body, {
           status: range ? 206 : 200,
@@ -1290,19 +1316,20 @@ export default {
           // else the first item (so video-only albums still get a frame).
           let bannerPhotoId = null;
           let bannerContentType = '';
+          let bannerThumbKey = '';
           if (canPreview) {
             for (const candidate of [row.banner_photo_id, row.cover_photo_id]) {
               if (!candidate) continue;
               const photo = await env.DB.prepare(
-                'SELECT id, content_type FROM album_photos WHERE id = ? AND album_id = ?'
+                'SELECT id, content_type, thumb_key FROM album_photos WHERE id = ? AND album_id = ?'
               ).bind(candidate, row.id).first();
-              if (photo) { bannerPhotoId = photo.id; bannerContentType = photo.content_type || ''; break; }
+              if (photo) { bannerPhotoId = photo.id; bannerContentType = photo.content_type || ''; bannerThumbKey = photo.thumb_key || ''; break; }
             }
             if (!bannerPhotoId) {
               const first = await env.DB.prepare(
-                'SELECT id, content_type FROM album_photos WHERE album_id = ? ORDER BY sort_order ASC, created_at ASC LIMIT 1'
+                'SELECT id, content_type, thumb_key FROM album_photos WHERE album_id = ? ORDER BY sort_order ASC, created_at ASC LIMIT 1'
               ).bind(row.id).first();
-              if (first) { bannerPhotoId = first.id; bannerContentType = first.content_type || ''; }
+              if (first) { bannerPhotoId = first.id; bannerContentType = first.content_type || ''; bannerThumbKey = first.thumb_key || ''; }
             }
           }
           albums.push({
@@ -1314,6 +1341,7 @@ export default {
             bannerPhotoId,
             bannerContentType,
             bannerUrl: bannerPhotoId ? await signPhoto(row.id, bannerPhotoId) : null,
+            bannerThumbUrl: bannerPhotoId && bannerThumbKey ? await signPhoto(row.id, bannerPhotoId, 'thumb') : null,
             photoCount: Number(row.photo_count || 0),
             createdAt: row.created_at,
             updatedAt: row.updated_at
@@ -1356,6 +1384,7 @@ export default {
             name: photo.filename,
             contentType: photo.content_type || '',
             url: await signPhoto(albumId, photo.id),
+            thumbUrl: photo.thumb_key ? await signPhoto(albumId, photo.id, 'thumb') : null,
             createdAt: photo.created_at
           });
         }
@@ -1392,6 +1421,7 @@ export default {
             bannerPhotoId,
             bannerSet: !!album.banner_photo_id,
             bannerUrl: bannerMatch ? bannerMatch.url : null,
+            bannerThumbUrl: bannerMatch && bannerMatch.thumbUrl ? bannerMatch.thumbUrl : null,
             bannerContentType: bannerMatch ? bannerMatch.contentType : '',
             photos
           }
@@ -1769,6 +1799,41 @@ export default {
         }
       }
 
+      // PUT /api/admin/albums/:id/photos/:photoId/thumbnail — small JPEG preview made
+      // in the browser at upload. Grids load these instead of the full original.
+      if (parts.length === 7 && parts[4] === 'photos' && parts[6] === 'thumbnail' && method === 'PUT') {
+        const photoId = decodePart(parts[5]);
+        const photo = await env.DB.prepare(
+          'SELECT id, r2_key, thumb_key FROM album_photos WHERE id = ? AND album_id = ?'
+        ).bind(photoId, albumId).first();
+        if (!photo) return json({ error: 'Photo not found' }, 404);
+
+        const declaredType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+        if (declaredType && declaredType !== 'image/jpeg') {
+          return json({ error: 'Thumbnail must be a JPEG' }, 415);
+        }
+        const contentLength = Number(request.headers.get('Content-Length') || 0);
+        if (contentLength > ALBUM_THUMB_MAX_BYTES) {
+          return json({ error: 'Thumbnail is too large' }, 413);
+        }
+        const bytes = await request.arrayBuffer();
+        if (!bytes.byteLength || bytes.byteLength > ALBUM_THUMB_MAX_BYTES) {
+          return json({ error: 'Thumbnail is empty or too large' }, 413);
+        }
+
+        const thumbKey = `${ALBUM_KEY_PREFIX}${albumId}/${ALBUM_THUMB_PREFIX}${photoId}.jpg`;
+        await env.ALBUM_BUCKET.put(thumbKey, bytes, {
+          httpMetadata: { contentType: 'image/jpeg' }
+        });
+        await env.DB.prepare(
+          'UPDATE album_photos SET thumb_key = ? WHERE id = ? AND album_id = ?'
+        ).bind(thumbKey, photoId, albumId).run();
+        if (photo.thumb_key && photo.thumb_key !== thumbKey) {
+          await env.ALBUM_BUCKET.delete(photo.thumb_key);
+        }
+        return json({ success: true, thumbUrl: await signPhoto(albumId, photoId, 'thumb') });
+      }
+
       // POST /api/admin/albums/:id/uploads/abort { key, uploadId }
       if (parts.length === 6 && parts[4] === 'uploads' && parts[5] === 'abort' && method === 'POST') {
         let body;
@@ -1790,11 +1855,12 @@ export default {
       if (parts.length === 6 && parts[4] === 'photos' && method === 'DELETE') {
         const photoId = decodePart(parts[5]);
         const photo = await env.DB.prepare(
-          'SELECT id, r2_key FROM album_photos WHERE id = ? AND album_id = ?'
+          'SELECT id, r2_key, thumb_key FROM album_photos WHERE id = ? AND album_id = ?'
         ).bind(photoId, albumId).first();
         if (!photo) return json({ error: 'Photo not found' }, 404);
 
         await env.ALBUM_BUCKET.delete(photo.r2_key);
+        if (photo.thumb_key) await env.ALBUM_BUCKET.delete(photo.thumb_key);
         const now = new Date().toISOString();
         await env.DB.batch([
           env.DB.prepare('DELETE FROM album_photos WHERE id = ?').bind(photoId),

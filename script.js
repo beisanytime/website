@@ -919,6 +919,61 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const albumFileLimit = (file) => (albumIsVideoFile(file) ? 2 * 1024 * 1024 * 1024 : 20 * 1024 * 1024);
 
+    const ALBUM_THUMB_MAX_SIDE = 480;
+
+    const canvasToJpegBlob = (canvas) => new Promise((resolve) => {
+        try { canvas.toBlob((blob) => resolve(blob || null), 'image/jpeg', 0.82); }
+        catch (error) { resolve(null); }
+    });
+
+    const drawAlbumThumb = async (source, width, height, fill) => {
+        const scale = Math.min(1, ALBUM_THUMB_MAX_SIDE / Math.max(width, height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(width * scale));
+        canvas.height = Math.max(1, Math.round(height * scale));
+        const context = canvas.getContext('2d');
+        if (!context) return null;
+        context.fillStyle = fill;
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(source, 0, 0, canvas.width, canvas.height);
+        return await canvasToJpegBlob(canvas);
+    };
+
+    // Build a small JPEG preview in the browser so album grids do not download the
+    // full-resolution original (or a whole video) for every tile.
+    const createAlbumThumbnail = async (file) => {
+        const objectUrl = URL.createObjectURL(file);
+        try {
+            if (albumIsVideoFile(file)) {
+                const video = document.createElement('video');
+                video.muted = true;
+                video.playsInline = true;
+                video.preload = 'auto';
+                video.src = objectUrl;
+                await new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => reject(new Error('Video preview timed out')), 10000);
+                    video.onloadeddata = () => { clearTimeout(timer); resolve(); };
+                    video.onerror = () => { clearTimeout(timer); reject(new Error('Video preview failed')); };
+                });
+                if (!video.videoWidth || !video.videoHeight) return null;
+                const blob = await drawAlbumThumb(video, video.videoWidth, video.videoHeight, '#000000');
+                video.removeAttribute('src');
+                video.load();
+                return blob;
+            }
+            const image = new Image();
+            image.decoding = 'async';
+            image.src = objectUrl;
+            await image.decode();
+            if (!image.naturalWidth || !image.naturalHeight) return null;
+            return await drawAlbumThumb(image, image.naturalWidth, image.naturalHeight, '#ffffff');
+        } catch (error) {
+            return null;
+        } finally {
+            URL.revokeObjectURL(objectUrl);
+        }
+    };
+
     // Albums can hold dozens of large photos and videos. Loading each signed URL up
     // front pegs the network and the decoder, so media is attached only as it is about
     // to scroll into view; a shimmer covers the gap and the item fades in when ready.
@@ -980,9 +1035,11 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     };
 
-    const openAlbumLightbox = (photos, startIndex = 0) => {
+    const openAlbumLightbox = (photos, startIndex = 0, options = {}) => {
         if (!Array.isArray(photos) || !photos.length) return;
         let index = Math.max(0, Math.min(startIndex, photos.length - 1));
+        const failed = new Set();
+        let refreshing = false;
 
         const overlay = document.createElement('div');
         overlay.className = 'album-lightbox';
@@ -996,20 +1053,36 @@ document.addEventListener('DOMContentLoaded', () => {
         const video = overlay.querySelector('video');
         const caption = overlay.querySelector('figcaption');
         const navs = overlay.querySelectorAll('.album-lightbox-nav');
+        const retryStale = (photoIndex) => {
+            if (!options.refresh || failed.has(photoIndex) || refreshing) return;
+            failed.add(photoIndex);
+            refreshing = true;
+            Promise.resolve(options.refresh())
+                .then((ok) => {
+                    refreshing = false;
+                    if (ok !== false && index === photoIndex) show();
+                })
+                .catch(() => { refreshing = false; });
+        };
         const show = () => {
             const photo = photos[index];
             const isVideo = String(photo.contentType || '').startsWith('video/');
             if (isVideo) {
+                image.onerror = null;
                 image.removeAttribute('src');
                 image.style.display = 'none';
                 video.style.display = '';
+                video.onerror = () => retryStale(index);
                 video.src = photo.url;
+                video.load();
             } else {
+                video.onerror = null;
                 video.pause();
                 video.removeAttribute('src');
                 video.load();
                 video.style.display = 'none';
                 image.style.display = '';
+                image.onerror = () => retryStale(index);
                 image.src = photo.url;
                 image.alt = photo.name || '';
             }
@@ -1155,8 +1228,9 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             grid.innerHTML = albums.map(album => {
-                const bannerUrl = album.bannerUrl || album.coverUrl;
-                const bannerIsVideo = String(album.bannerContentType || '').startsWith('video/');
+                const bannerThumbUrl = album.bannerThumbUrl || '';
+                const bannerUrl = bannerThumbUrl || album.bannerUrl || album.coverUrl;
+                const bannerIsVideo = !bannerThumbUrl && String(album.bannerContentType || '').startsWith('video/');
                 return `
                 <a href="#" class="album-card" data-album-id="${escapeAttr(album.id)}">
                     <div class="album-cover">
@@ -1202,13 +1276,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const album = result.data.album;
             const photos = Array.isArray(album.photos) ? album.photos : [];
-            const bannerIsVideo = String(album.bannerContentType || '').startsWith('video/');
+            const bannerThumbUrl = album.bannerThumbUrl || '';
+            const bannerUrl = bannerThumbUrl || album.bannerUrl;
+            const bannerIsVideo = !bannerThumbUrl && String(album.bannerContentType || '').startsWith('video/');
             contentArea.innerHTML = `
-                ${album.bannerUrl ? `
+                ${bannerUrl ? `
                 <div class="album-banner${bannerIsVideo ? ' is-video' : ''}">
                     ${bannerIsVideo
-                        ? `<video src="${escapeAttr(album.bannerUrl)}#t=0.1" muted playsinline preload="metadata"></video>`
-                        : `<img src="${escapeAttr(album.bannerUrl)}" alt="" decoding="async">`}
+                        ? `<video src="${escapeAttr(bannerUrl)}#t=0.1" muted playsinline preload="metadata"></video>`
+                        : `<img src="${escapeAttr(bannerUrl)}" alt="" decoding="async">`}
                     <div class="album-banner-shade"></div>
                     <div class="album-banner-body">
                         <button class="btn btn-secondary btn-sm" onclick="loadPage('albums')"><i class="fas fa-arrow-left"></i> Albums</button>
@@ -1228,20 +1304,44 @@ document.addEventListener('DOMContentLoaded', () => {
                 ${photos.length
                     ? `<div class="album-photo-grid" id="albumPhotoGrid">${photos.map((photo, index) => {
                         const isVideo = String(photo.contentType || '').startsWith('video/');
+                        const previewUrl = photo.thumbUrl || photo.url;
+                        const previewIsVideo = isVideo && !photo.thumbUrl;
                         return `
                         <button class="album-photo${isVideo ? ' is-video' : ''}" data-photo-index="${index}" aria-label="Open ${isVideo ? 'video' : 'photo'} ${index + 1}">
-                            ${isVideo
-                                ? `<video data-album-src="${escapeAttr(photo.url)}" muted playsinline preload="none"></video><span class="album-play-badge"><i class="fas fa-play"></i></span>`
-                                : `<img data-album-src="${escapeAttr(photo.url)}" alt="${escapeAttr(photo.name || '')}" loading="lazy" decoding="async">`}
+                            ${previewIsVideo
+                                ? `<video data-album-src="${escapeAttr(previewUrl)}" muted playsinline preload="none"></video><span class="album-play-badge"><i class="fas fa-play"></i></span>`
+                                : `<img data-album-src="${escapeAttr(previewUrl)}" alt="${escapeAttr(photo.name || '')}" loading="lazy" decoding="async">${isVideo ? '<span class="album-play-badge"><i class="fas fa-play"></i></span>' : ''}`}
                         </button>`;
                     }).join('')}</div>`
                     : `<div class="empty-state"><div class="empty-icon"><i class="fas fa-images"></i></div><h3>No photos or videos yet</h3><p style="color:var(--text-muted);">This album is still empty.</p></div>`}`;
 
+            // Signed media URLs expire; if a click hits a stale link, fetch the album
+            // once more and retry with fresh URLs instead of showing a blank viewer.
+            const refreshAlbumPhotos = async () => {
+                const fresh = await albumFetch(`/api/albums/${encodeURIComponent(id)}`, {}, id);
+                const list = fresh.ok && fresh.data && fresh.data.album && Array.isArray(fresh.data.album.photos)
+                    ? fresh.data.album.photos
+                    : null;
+                if (!list) return false;
+                let changed = false;
+                list.forEach((freshPhoto) => {
+                    const local = photos.find(item => item.id === freshPhoto.id);
+                    if (!local) return;
+                    if (freshPhoto.url && freshPhoto.url !== local.url) { local.url = freshPhoto.url; changed = true; }
+                    const nextThumb = freshPhoto.thumbUrl || null;
+                    if (nextThumb !== (local.thumbUrl || null)) { local.thumbUrl = nextThumb; changed = true; }
+                });
+                return changed;
+            };
             const grid = document.getElementById('albumPhotoGrid');
             if (grid) {
                 grid.addEventListener('click', (event) => {
                     const button = event.target.closest('.album-photo');
-                    if (button) openAlbumLightbox(photos, Number(button.dataset.photoIndex) || 0);
+                    if (button) {
+                        openAlbumLightbox(photos, Number(button.dataset.photoIndex) || 0, {
+                            refresh: refreshAlbumPhotos
+                        });
+                    }
                 });
                 setupAlbumMediaLoading(grid);
             }
@@ -1390,7 +1490,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 || ((photos.find(photo => !String(photo.contentType || '').startsWith('video/'))) || {}).id
                 || null;
             const bannerPhotoId = album.bannerPhotoId || null;
-            const bannerIsVideo = String(album.bannerContentType || '').startsWith('video/');
+            const manageBannerThumbUrl = album.bannerThumbUrl || '';
+            const manageBannerUrl = manageBannerThumbUrl || album.bannerUrl;
+            const bannerIsVideo = !manageBannerThumbUrl && String(album.bannerContentType || '').startsWith('video/');
 
             contentArea.innerHTML = `
                 <div class="admin-hero">
@@ -1404,11 +1506,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     </div>
                 </div>
 
-                ${album.bannerUrl ? `
+                ${manageBannerUrl ? `
                 <div class="album-manage-banner">
                     ${bannerIsVideo
-                        ? `<video src="${escapeAttr(album.bannerUrl)}#t=0.1" muted playsinline preload="metadata"></video>`
-                        : `<img src="${escapeAttr(album.bannerUrl)}" alt="">`}
+                        ? `<video src="${escapeAttr(manageBannerUrl)}#t=0.1" muted playsinline preload="metadata"></video>`
+                        : `<img src="${escapeAttr(manageBannerUrl)}" alt="">`}
                     <div class="album-manage-banner-info">
                         <span class="album-banner-label"><i class="fas fa-panorama"></i> Album banner</span>
                         <span class="admin-panel-sub">${album.bannerSet ? 'Custom banner' : 'Using the album thumbnail'}</span>
@@ -1486,13 +1588,15 @@ document.addEventListener('DOMContentLoaded', () => {
                     <div class="album-manage-grid" id="albumManageGrid">
                         ${photos.length ? photos.map(photo => {
                             const isVideo = String(photo.contentType || '').startsWith('video/');
+                            const previewUrl = photo.thumbUrl || photo.url;
+                            const previewIsVideo = isVideo && !photo.thumbUrl;
                             return `
                             <div class="album-manage-item">
                                 ${photo.id === coverPhotoId ? '<span class="album-cover-tag"><i class="fas fa-star"></i> Cover</span>' : ''}
                                 ${photo.id === bannerPhotoId ? '<span class="album-cover-tag album-banner-tag"><i class="fas fa-panorama"></i> Banner</span>' : ''}
-                                ${isVideo
-                                    ? `<video data-album-src="${escapeAttr(photo.url)}" muted playsinline preload="none"></video>`
-                                    : `<img data-album-src="${escapeAttr(photo.url)}" alt="${escapeAttr(photo.name || '')}" loading="lazy" decoding="async">`}
+                                ${previewIsVideo
+                                    ? `<video data-album-src="${escapeAttr(previewUrl)}" muted playsinline preload="none"></video>`
+                                    : `<img data-album-src="${escapeAttr(previewUrl)}" alt="${escapeAttr(photo.name || '')}" loading="lazy" decoding="async">`}
                                 <div class="album-manage-actions">
                                     <button class="btn btn-secondary btn-sm" data-banner-photo="${escapeAttr(photo.id)}"><i class="fas fa-panorama"></i> Banner</button>
                                     ${isVideo ? '' : `<button class="btn btn-secondary btn-sm" data-cover-photo="${escapeAttr(photo.id)}"><i class="fas fa-star"></i> Cover</button>`}
@@ -1692,6 +1796,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
                     const startBytes = finishedBytes;
                     let lastBytes = 0;
+                    let uploadedPhotoId = null;
                     updateQueueItem(i, { percent: 0, status: '0%', detail: 'Starting…', tone: 'is-active' });
                     updateOverallProgress(startBytes, `Uploading ${i + 1} of ${files.length}: ${file.name}`);
 
@@ -1752,6 +1857,8 @@ document.addEventListener('DOMContentLoaded', () => {
                             if (!completed.ok) {
                                 throw new Error((completed.data && completed.data.error) || 'Unable to finish the upload');
                             }
+                            const completedPhoto = completed.data && completed.data.photo;
+                            if (completedPhoto && completedPhoto.id) uploadedPhotoId = completedPhoto.id;
                         } else {
                             const send = () => xhrSend({
                                 url: `${MAIN_API_URL}/api/admin/albums/${encodeURIComponent(id)}/photos?name=${encodeURIComponent(file.name)}`,
@@ -1767,6 +1874,24 @@ document.addEventListener('DOMContentLoaded', () => {
                             if (response.status === 401 && await ensureAdminCredential(true)) response = await send();
                             if (!response.ok) {
                                 throw new Error((response.data && response.data.error) || `Upload failed (HTTP ${response.status})`);
+                            }
+                            const createdPhoto = response.data && response.data.photo;
+                            if (createdPhoto && createdPhoto.id) uploadedPhotoId = createdPhoto.id;
+                        }
+
+                        // Best effort: attach a small preview so the album grid stays fast.
+                        if (uploadedPhotoId) {
+                            try {
+                                const thumbBlob = await createAlbumThumbnail(file);
+                                if (thumbBlob) {
+                                    await adminRequest(`/api/admin/albums/${encodeURIComponent(id)}/photos/${encodeURIComponent(uploadedPhotoId)}/thumbnail`, {
+                                        method: 'PUT',
+                                        headers: { 'Content-Type': 'image/jpeg' },
+                                        body: thumbBlob
+                                    });
+                                }
+                            } catch (error) {
+                                console.warn('Unable to upload preview thumbnail:', error);
                             }
                         }
                     } catch (error) {
